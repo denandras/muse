@@ -5,6 +5,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   Library,
+  BookOpen,
   FolderTree,
   Palette,
   Settings,
@@ -16,6 +17,7 @@ import ReconnectBanner from "@/components/ReconnectBanner";
 
 const NAV_ITEMS = [
   { href: "/library", label: "Library", icon: Library },
+  { href: "/reader", label: "Reader", icon: BookOpen },
   { href: "/playlists", label: "Playlists", icon: ListMusic },
   { href: "/genres", label: "Genres", icon: FolderTree },
   { href: "/moods", label: "Moods", icon: Palette },

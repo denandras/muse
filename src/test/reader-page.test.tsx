@@ -1,5 +1,5 @@
 /**
- * Reader UI tests for /library (src/app/library/page.tsx) — snapshot mode.
+ * Reader UI tests for /reader (src/app/reader/page.tsx) — snapshot mode.
  *
  * Mocks the /api/spotify/snapshot/* routes and asserts:
  *   - the page loads from the snapshot summary + paginated tracks only
@@ -8,7 +8,7 @@
  *   - every item has an "Open in Spotify" link (target=_blank, rel=noopener)
  *   - albums fetch their stored track chunk lazily on expand (bonus/deluxe)
  *   - forbidden playlists show the Open in Spotify fallback row without a fetch
- *   - there are no Play / Pause / Play all controls anywhere
+ *   - there are no Play / Pause / play-everything controls anywhere
  *   - a 401 shows the prominent Reconnect state
  *   - no snapshot → empty-state card + auto-started Sync loop
  *   - the Sync button runs the POST sync loop, shows progress, then reloads
@@ -16,7 +16,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
-import LibraryPage from "@/app/library/page";
+import LibraryPage from "@/app/reader/page";
 
 const originalFetch = globalThis.fetch;
 

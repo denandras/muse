@@ -1,548 +1,799 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  AlertCircle,
-  ChevronDown,
-  ChevronRight,
-  Disc3,
-  ExternalLink,
-  ListMusic,
-  Loader2,
-  Music,
-  RefreshCw,
-  Search,
-  Users,
-  X,
-} from "lucide-react";
-import { spotifyOpenUrl, type ReaderTrack } from "@/lib/spotify-reader";
-import type {
-  SnapshotSummary,
-  SnapshotTracksPage,
-  SyncProgress,
-} from "@/lib/spotify-snapshot";
+import { useEffect, useMemo, useState, useCallback } from "react";
+import { useRouter } from "next/navigation";
+import { motion } from "framer-motion";
+import { Loader2, ChevronLeft, ChevronRight, Search, X } from "lucide-react";
+import type { Album, Genre, Mood, Track, ViewMode, SortKey, SortDirection } from "@/lib/types";
+import FilterBar, { type FilterState } from "@/components/FilterBar";
+import ViewModeSwitch from "@/components/ViewModeSwitch";
+import TrackRow from "@/components/TrackRow";
+import AlbumRow from "@/components/AlbumRow";
+import SyncButton from "@/components/SyncButton";
+import TrackDetailModal from "@/components/TrackDetailModal";
+import AlbumDetailModal from "@/components/AlbumDetailModal";
 
-/**
- * /library — the Spotify reader, rendered from the persisted Supabase
- * snapshot (public.reader_snapshots) instead of hydrating ~750 Spotify
- * endpoints from the browser on every load.
- *
- * On mount: GET /api/spotify/snapshot/summary (small, fast). If a snapshot
- * exists the reader paints immediately, the Everything list is loaded
- * page-by-page from /api/spotify/snapshot/tracks, and Albums / Playlists
- * fetch their track chunks lazily when a row is expanded.
- *
- * The Sync button runs POST /api/spotify/snapshot/sync in a loop (one bounded
- * server-side chunk per call, resumable, persisted after every chunk) until
- * the snapshot is complete, then reloads the summary + tracks.
- *
- * No in-app playback: every row opens in Spotify.
- */
+// --- sessionStorage cache for library data -------------------------------
+// Caching avoids refetching ~1700 tracks every time the user navigates
+// away and back. Data is shown instantly from cache; a background revalidate
+// runs only when the cache is older than STALE_MS.
+const CACHE_VERSION = 5;
+const CACHE_KEY = `muse:library:v${CACHE_VERSION}`;
+const STALE_MS = 10 * 60 * 1000; // 10 minutes
 
-type Tab = "everything" | "albums" | "playlists" | "artists" | "recent";
-type Status = "loading" | "ready" | "empty" | "expired" | "error";
-
-const PAGE_CHUNK = 200;
-const TRACKS_PAGE_LIMIT = 2000;
-const TRACKS_PAGE_CONCURRENCY = 4;
-/** POST /api/spotify/snapshot/sync attempts per chunk before giving up. */
-const SYNC_MAX_ATTEMPTS = 3;
-/** Backoff between retries of a failed sync chunk (e.g. a Cloudflare 524). */
-const SYNC_RETRY_DELAY_MS = 2000;
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+interface LibraryCache {
+  ts: number;
+  tracks: Track[];
+  albums: Album[];
+  genres: Genre[];
+  moods: Mood[];
 }
 
-const TABS: Array<{ id: Tab; label: string }> = [
-  { id: "everything", label: "Everything" },
-  { id: "albums", label: "Albums" },
-  { id: "playlists", label: "Playlists" },
-  { id: "artists", label: "Artists" },
-  { id: "recent", label: "Recently played" },
-];
-
-function formatDuration(ms: number): string {
-  if (!ms || !Number.isFinite(ms)) return "0:00";
-  const totalSec = Math.max(0, Math.round(ms / 1000));
-  const m = Math.floor(totalSec / 60);
-  const s = totalSec % 60;
-  return `${m}:${s.toString().padStart(2, "0")}`;
-}
-
-function formatPlayedAt(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  return d.toLocaleString(undefined, {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
-
-function formatSyncedAt(iso: string | null): string {
-  if (!iso) return "";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  return d.toLocaleString(undefined, {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
-
-function syncProgressLabel(progress: SyncProgress | null): string {
-  if (!progress) return "Starting sync…";
-  if (progress.label) return progress.label;
-  switch (progress.phase) {
-    case "summary":
-      return "Reading your library…";
-    case "albums":
-      if (progress.albumDone >= progress.albumTotal && progress.playlistTotal > 0) {
-        return `Syncing playlists ${progress.playlistDone}/${progress.playlistTotal}…`;
-      }
-      return `Syncing albums ${progress.albumDone}/${progress.albumTotal}…`;
-    case "playlists":
-      return `Syncing playlists ${progress.playlistDone}/${progress.playlistTotal}…`;
-    case "finalize":
-      return "Finishing sync…";
+function readCache(): LibraryCache | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as LibraryCache;
+    if (
+      !parsed ||
+      !Array.isArray(parsed.tracks) ||
+      !Array.isArray(parsed.albums)
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
   }
+}
+
+function writeCache(cache: LibraryCache) {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(CACHE_KEY, JSON.stringify(cache));
+  } catch {
+    // sessionStorage may be full (large libraries); silently ignore.
+  }
+}
+
+function clearCache() {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.removeItem(CACHE_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+// --- Unified list type ---------------------------------------------------
+// Albums and tracks are merged into a single sorted list so they appear
+// interleaved in sort order rather than as two separate sections.
+type UnifiedItem =
+  | { kind: "album"; album: Album }
+  | { kind: "track"; track: Track };
+
+function sortUnified(
+  a: UnifiedItem,
+  b: UnifiedItem,
+  key: SortKey,
+  direction: SortDirection
+): number {
+  const mul = direction === "asc" ? 1 : -1;
+  const aTitle = a.kind === "album" ? a.album.title : a.track.title;
+  const bTitle = b.kind === "album" ? b.album.title : b.track.title;
+  const aArtist = a.kind === "album" ? a.album.artist : a.track.artist;
+  const bArtist = b.kind === "album" ? b.album.artist : b.track.artist;
+  const aStars = a.kind === "album" ? a.album.stars : a.track.stars;
+  const bStars = b.kind === "album" ? b.album.stars : b.track.stars;
+  const aAdded = a.kind === "album" ? a.album.added_at : a.track.added_at;
+  const bAdded = b.kind === "album" ? b.album.added_at : b.track.added_at;
+  switch (key) {
+    case "title":
+      return aTitle.localeCompare(bTitle) * mul;
+    case "artist":
+      return aArtist.localeCompare(bArtist) * mul;
+    case "album":
+      // For tracks, sort by album_title; for albums, sort by title (they ARE the album).
+      {
+        const aAlbum = a.kind === "album" ? a.album.title : (a.track.album_title ?? "");
+        const bAlbum = b.kind === "album" ? b.album.title : (b.track.album_title ?? "");
+        return aAlbum.localeCompare(bAlbum) * mul;
+      }
+    case "stars":
+      return ((aStars ?? 0) - (bStars ?? 0)) * mul;
+    case "play_count":
+      // Albums have no play count; treat as 0.
+      {
+        const aCount = a.kind === "album" ? 0 : a.track.play_count_all_time;
+        const bCount = b.kind === "album" ? 0 : b.track.play_count_all_time;
+        return (aCount - bCount) * mul;
+      }
+    case "added_at":
+      return (new Date(aAdded).getTime() - new Date(bAdded).getTime()) * mul;
+    case "last_played_at": {
+      const aVal = a.kind === "album" ? 0 : (a.track.last_played_at ? new Date(a.track.last_played_at).getTime() : 0);
+      const bVal = b.kind === "album" ? 0 : (b.track.last_played_at ? new Date(b.track.last_played_at).getTime() : 0);
+      return (aVal - bVal) * mul;
+    }
+    case "updated_at": {
+      const aU = a.kind === "album" ? a.album.updated_at : a.track.updated_at;
+      const bU = b.kind === "album" ? b.album.updated_at : b.track.updated_at;
+      const aVal = aU ? new Date(aU).getTime() : 0;
+      const bVal = bU ? new Date(bU).getTime() : 0;
+      return (aVal - bVal) * mul;
+    }
+    default:
+      return 0;
+  }
+}
+
+// --- Pagination ----------------------------------------------------------
+// Desktop (sm breakpoint and up) shows 50 items per page; mobile shows 20
+// to avoid excessive scrolling on small screens.
+const DESKTOP_PAGE_SIZE = 50;
+const MOBILE_PAGE_SIZE = 20;
+
+/** Returns true when the viewport is >= the Tailwind `sm` breakpoint (640px). */
+function useIsDesktop() {
+  const [isDesktop, setIsDesktop] = useState(
+    typeof window !== "undefined" ? window.innerWidth >= 640 : true
+  );
+  useEffect(() => {
+    const mql = window.matchMedia("(min-width: 640px)");
+    const handler = (e: MediaQueryListEvent) => setIsDesktop(e.matches);
+    mql.addEventListener("change", handler);
+    return () => mql.removeEventListener("change", handler);
+  }, []);
+  return isDesktop;
 }
 
 export default function LibraryPage() {
-  const [status, setStatus] = useState<Status>("loading");
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [reloadTick, setReloadTick] = useState(0);
+  const [tracks, setTracks] = useState<Track[]>([]);
+  const [albums, setAlbums] = useState<Album[]>([]);
+  const [genres, setGenres] = useState<Genre[]>([]);
+  const [moods, setMoods] = useState<Mood[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [hydrated, setHydrated] = useState(false);
 
-  const [summary, setSummary] = useState<SnapshotSummary | null>(null);
-  const [flatTracks, setFlatTracks] = useState<ReaderTrack[]>([]);
-  const [flatTotal, setFlatTotal] = useState(0);
-  const [tracksLoading, setTracksLoading] = useState(false);
+  const [view, setView] = useState<ViewMode>("both");
+  const [filters, setFilters] = useState<FilterState>({
+    search: "",
+    genreFilters: {},
+    moodFilters: {},
+    stars: null,
+    favoritesOnly: false,
+    trackLevelStars: true,
+    sort: "added_at",
+    sortDirection: "desc",
+    minDuration: null,
+    maxDuration: null,
+  });
 
-  const [albumTracks, setAlbumTracks] = useState<Record<string, ReaderTrack[]>>(
-    {}
-  );
-  const [playlistTracks, setPlaylistTracks] = useState<
-    Record<string, ReaderTrack[]>
-  >({});
-  const [forbiddenPlaylists, setForbiddenPlaylists] = useState<
-    Record<string, true>
-  >({});
-  const [loadingAlbums, setLoadingAlbums] = useState<Record<string, boolean>>(
-    {}
-  );
-  const [loadingPlaylists, setLoadingPlaylists] = useState<
-    Record<string, boolean>
-  >({});
+  const isDesktop = useIsDesktop();
+  const pageSize = isDesktop ? DESKTOP_PAGE_SIZE : MOBILE_PAGE_SIZE;
 
-  const [syncing, setSyncing] = useState(false);
-  const [syncProgress, setSyncProgress] = useState<SyncProgress | null>(null);
-  const [syncError, setSyncError] = useState<string | null>(null);
-  const autoSyncRef = useRef(false);
+  // Single pagination state for the unified list.
+  const [unifiedPage, setUnifiedPage] = useState(0);
 
-  const [tab, setTab] = useState<Tab>("everything");
-  const [search, setSearch] = useState("");
-  const [expandedAlbums, setExpandedAlbums] = useState<Record<string, boolean>>(
-    {}
-  );
-  const [expandedPlaylists, setExpandedPlaylists] = useState<
-    Record<string, boolean>
-  >({});
-  const [visibleCount, setVisibleCount] = useState(PAGE_CHUNK);
+  // Track detail modal state
+  const [editingTrack, setEditingTrack] = useState<Track | null>(null);
+  // Album detail modal state
+  const [editingAlbum, setEditingAlbum] = useState<Album | null>(null);
 
-  const reload = useCallback(() => setReloadTick((n) => n + 1), []);
+  // Read ?track=ID query param to open the detail modal for that track
+  const router = useRouter();
 
-  // ── Sync loop: POST one bounded chunk at a time until done ────────────────
-  const runSync = useCallback(async () => {
-    setSyncing(true);
-    setSyncError(null);
-    setSyncProgress(null);
+  // When tracks are loaded and a ?track=ID param is present, open the
+  // detail modal for that track. Clears the param after opening so
+  // navigating back doesn't re-open it.
+  useEffect(() => {
+    if (tracks.length === 0) return;
+    const params = new URLSearchParams(window.location.search);
+    const trackId = params.get("track");
+    if (!trackId) return;
+    const track = tracks.find((t) => t.id === trackId);
+    if (track) {
+      setEditingTrack(track);
+      router.replace("/library", { scroll: false });
+    }
+  }, [tracks, router]);
+
+  // Fetch all library data from the API and write to cache + state.
+  const fetchLibrary = useCallback(async (): Promise<boolean> => {
     try {
-      let cursor: string | null = null;
-      for (;;) {
-        let progress: SyncProgress | null = null;
-        let failure: string | null = null;
+      const [tRes, aRes, gRes, mRes] = await Promise.all([
+        fetch("/api/tracks"),
+        fetch("/api/albums"),
+        fetch("/api/genres"),
+        fetch("/api/moods"),
+      ]);
+      const [t, a, g, m] = await Promise.all([
+        tRes.json(),
+        aRes.json(),
+        gRes.json(),
+        mRes.json(),
+      ]);
+      const nextTracks = Array.isArray(t) ? t : t.tracks ?? [];
+      const nextAlbums = Array.isArray(a) ? a : a.albums ?? [];
+      const nextGenres = Array.isArray(g) ? g : g.genres ?? [];
+      const nextMoods = Array.isArray(m) ? m : m.moods ?? [];
+      setTracks(nextTracks);
+      setAlbums(nextAlbums);
+      setGenres(nextGenres);
+      setMoods(nextMoods);
+      setError(null);
+      writeCache({
+        ts: Date.now(),
+        tracks: nextTracks,
+        albums: nextAlbums,
+        genres: nextGenres,
+        moods: nextMoods,
+      });
+      return true;
+    } catch (e) {
+      setError(String(e));
+      return false;
+    }
+  }, []);
 
-        // Retry the same chunk a couple of times (2 s backoff) before giving
-        // up — a transient Cloudflare 524 or network blip should not abort a
-        // long resumable sync.
-        for (let attempt = 1; attempt <= SYNC_MAX_ATTEMPTS; attempt++) {
-          let res: Response;
-          try {
-            res = await fetch("/api/spotify/snapshot/sync", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ cursor }),
+  // On mount: hydrate from cache instantly; always refetch in background.
+  // We always do a background fetch (even with fresh cache) to recover from
+  // stale empty caches caused by previous auth failures.
+  useEffect(() => {
+    const cache = readCache();
+    const hasCacheData = cache && (cache.tracks.length > 0 || cache.albums.length > 0);
+    if (hasCacheData) {
+      setTracks(cache.tracks);
+      setAlbums(cache.albums);
+      setGenres(cache.genres);
+      setMoods(cache.moods);
+      setLoading(false);
+      setHydrated(true);
+    } else {
+      // No cache or empty cache — show spinner until first fetch completes.
+      setHydrated(true);
+      setLoading(true);
+    }
+    // Always refetch in background
+    void fetchLibrary().then((ok) => {
+      if (ok) setLoading(false);
+    });
+  }, [fetchLibrary]);
+
+  // Public reload used by the Sync button — forces a fresh fetch.
+  const loadLibrary = useCallback(() => {
+    setLoading(true);
+    void fetchLibrary().then((ok) => {
+      if (ok) setLoading(false);
+    });
+  }, [fetchLibrary]);
+
+  const updateFilters = useCallback(
+    (next: Partial<FilterState>) =>
+      setFilters((prev) => ({ ...prev, ...next })),
+    []
+  );
+
+  // Reset pagination to first page whenever filters, view, or page size
+  // change so the user always lands on a non-empty page. Page size changes
+  // when the viewport crosses the sm breakpoint (desktop <-> mobile).
+  useEffect(() => {
+    setUnifiedPage(0);
+  }, [filters, view, pageSize]);
+
+  // Derive include/exclude sets from the tri-state genre filter.
+  // When a parent genre is included/excluded, all its descendants are
+  // automatically included/excluded too — selecting a parent filters by
+  // all children, per the tree-structure requirement.
+  const genreDescendantIds = useMemo(() => {
+    // Build a map from genre id → set of all descendant ids (not including self).
+    const descMap = new Map<string, Set<string>>();
+    const collect = (genre: Genre): Set<string> => {
+      const set = new Set<string>();
+      if (genre.children?.length) {
+        for (const child of genre.children) {
+          set.add(child.id);
+          for (const d of collect(child)) set.add(d);
+        }
+      }
+      descMap.set(genre.id, set);
+      return set;
+    };
+    genres.forEach(collect);
+    return descMap;
+  }, [genres]);
+
+  const genreIncludeIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const [id, state] of Object.entries(filters.genreFilters)) {
+      if (state === "include") {
+        ids.add(id);
+        // Add all descendant genres
+        const desc = genreDescendantIds.get(id);
+        if (desc) for (const d of desc) ids.add(d);
+      }
+    }
+    return ids.size > 0 ? ids : null;
+  }, [filters.genreFilters, genreDescendantIds]);
+
+  const genreExcludeIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const [id, state] of Object.entries(filters.genreFilters)) {
+      if (state === "exclude") {
+        ids.add(id);
+        const desc = genreDescendantIds.get(id);
+        if (desc) for (const d of desc) ids.add(d);
+      }
+    }
+    return ids.size > 0 ? ids : null;
+  }, [filters.genreFilters, genreDescendantIds]);
+
+  // Same for moods.
+  const moodIncludeIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const [id, state] of Object.entries(filters.moodFilters)) {
+      if (state === "include") ids.add(id);
+    }
+    return ids.size > 0 ? ids : null;
+  }, [filters.moodFilters]);
+
+  const moodExcludeIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const [id, state] of Object.entries(filters.moodFilters)) {
+      if (state === "exclude") ids.add(id);
+    }
+    return ids.size > 0 ? ids : null;
+  }, [filters.moodFilters]);
+
+  const showAlbums = view === "albums" || view === "both";
+  const showTracks = view === "tracks" || view === "both";
+
+  // Compute min/max track duration across the library for the duration
+  // filter slider range. Uses tracks with a non-null duration_ms.
+  const durationRange = useMemo(() => {
+    let min = Infinity;
+    let max = 0;
+    for (const t of tracks) {
+      if (t.duration_ms && t.duration_ms > 0) {
+        if (t.duration_ms < min) min = t.duration_ms;
+        if (t.duration_ms > max) max = t.duration_ms;
+      }
+    }
+    if (min === Infinity) min = 0;
+    return { min: Math.floor(min / 1000), max: Math.ceil(max / 1000) };
+  }, [tracks]);
+
+  // Tracks grouped by album spotify id (for album expansion + duration filter).
+  // Sorted by disc_number, then track_number so album tracks appear in
+  // their actual album order (not import/added_at order).
+  // MUST be declared before filteredAlbums (which uses it for the duration
+  // filter) — useMemo TDZ ordering rule.
+  const tracksByAlbum = useMemo(() => {
+    const map = new Map<string, Track[]>();
+    tracks.forEach((t) => {
+      if (!t.album_spotify_id) return;
+      const arr = map.get(t.album_spotify_id) ?? [];
+      arr.push(t);
+      map.set(t.album_spotify_id, arr);
+    });
+    map.forEach((arr) => {
+      arr.sort((a, b) => {
+        const discDiff = (a.disc_number ?? 99) - (b.disc_number ?? 99);
+        if (discDiff !== 0) return discDiff;
+        const tnDiff = (a.track_number ?? 99) - (b.track_number ?? 99);
+        if (tnDiff !== 0) return tnDiff;
+        return a.title.localeCompare(b.title);
+      });
+    });
+    return map;
+  }, [tracks]);
+
+  // Filter albums (computed first so filteredTracks can exclude
+  // tracks that are already shown inside a displayed album row).
+  const filteredAlbums = useMemo(() => {
+    const q = filters.search.trim().toLowerCase();
+    return albums
+      .filter((a) => {
+        if (filters.favoritesOnly && !a.is_favorite) return false;
+        if (q) {
+          const hay = `${a.title} ${a.artist}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        // Genre tri-state filter
+        const aGenreIds = (a.genres ?? []).map((g) => g.id);
+        if (genreIncludeIds) {
+          // Must have at least one included genre
+          if (!aGenreIds.some((id) => genreIncludeIds.has(id))) return false;
+        }
+        if (genreExcludeIds) {
+          // Must NOT have any excluded genre
+          if (aGenreIds.some((id) => genreExcludeIds.has(id))) return false;
+        }
+        // Mood tri-state filter
+        const aMoodIds = (a.moods ?? []).map((m) => m.id);
+        if (moodIncludeIds) {
+          if (!aMoodIds.some((id) => moodIncludeIds.has(id))) return false;
+        }
+        if (moodExcludeIds) {
+          if (aMoodIds.some((id) => moodExcludeIds.has(id))) return false;
+        }
+        if (filters.stars === "unrated") {
+          if (a.stars !== null) return false;
+        } else if (typeof filters.stars === "number") {
+          if (a.stars === null || a.stars < filters.stars) return false;
+        }
+        // Duration filter: album passes if any of its tracks are in range.
+        // When duration filter is active and the album has tracks in the
+        // tracksByAlbum map, check those. If no tracks found, let the album
+        // pass (don't hide albums just because we don't have track data).
+        if (filters.minDuration !== null || filters.maxDuration !== null) {
+          const albumTracks = a.spotify_id
+            ? tracksByAlbum.get(a.spotify_id) ?? []
+            : a.tracks ?? [];
+          if (albumTracks.length > 0) {
+            const anyInRange = albumTracks.some((t) => {
+              if (!t.duration_ms) return false;
+              const durSec = t.duration_ms / 1000;
+              if (filters.minDuration !== null && durSec < filters.minDuration) return false;
+              if (filters.maxDuration !== null && durSec > filters.maxDuration) return false;
+              return true;
             });
-          } catch {
-            failure = "Could not reach the server while syncing.";
-            if (attempt < SYNC_MAX_ATTEMPTS) {
-              await sleep(SYNC_RETRY_DELAY_MS);
-              continue;
-            }
-            break;
-          }
-
-          if (res.status === 401) {
-            setStatus("expired");
-            return;
-          }
-
-          if (!res.ok) {
-            const body = (await res.json().catch(() => null)) as {
-              error?: string;
-            } | null;
-            failure = body?.error ?? `Sync failed (${res.status})`;
-            if (attempt < SYNC_MAX_ATTEMPTS) {
-              await sleep(SYNC_RETRY_DELAY_MS);
-              continue;
-            }
-            break;
-          }
-
-          try {
-            progress = (await res.json()) as SyncProgress;
-            failure = null;
-            break;
-          } catch {
-            failure = "Could not read the sync response.";
-            if (attempt < SYNC_MAX_ATTEMPTS) {
-              await sleep(SYNC_RETRY_DELAY_MS);
-              continue;
-            }
-            break;
+            if (!anyInRange) return false;
           }
         }
+        return true;
+      })
+      .sort((a, b) => sortAlbums(a, b, filters.sort, filters.sortDirection));
+  }, [albums, filters, genreIncludeIds, genreExcludeIds, moodIncludeIds, moodExcludeIds, tracksByAlbum]);
 
-        if (!progress) {
-          setSyncError(failure ?? "Sync failed");
-          return;
-        }
-
-        setSyncProgress(progress);
-        if (progress.done) break;
-        cursor = "continue";
-      }
-      // Fresh snapshot written — reload summary + tracks.
-      setReloadTick((n) => n + 1);
-    } finally {
-      setSyncing(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    setVisibleCount(PAGE_CHUNK);
-  }, [tab, search]);
-
-  // ── Initial load: snapshot summary + paginated flat tracks ────────────────
-  useEffect(() => {
-    const controller = new AbortController();
-    const { signal } = controller;
-    const aborted = () => signal.aborted;
-
-    async function load() {
-      setStatus("loading");
-      setErrorMessage(null);
-      setFlatTracks([]);
-      setFlatTotal(0);
-      setAlbumTracks({});
-      setPlaylistTracks({});
-      setForbiddenPlaylists({});
-      setLoadingAlbums({});
-      setLoadingPlaylists({});
-
-      let snapshotSummary: SnapshotSummary;
-      try {
-        const res = await fetch("/api/spotify/snapshot/summary", {
-          cache: "no-store",
-          signal,
-        });
-        if (res.status === 401) {
-          if (!aborted()) setStatus("expired");
-          return;
-        }
-        if (!res.ok) {
-          const body = (await res.json().catch(() => null)) as {
-            error?: string;
-          } | null;
-          if (!aborted()) {
-            setStatus("error");
-            setErrorMessage(
-              body?.error ?? `Snapshot API error ${res.status}`
-            );
-          }
-          return;
-        }
-        snapshotSummary = (await res.json()) as SnapshotSummary;
-      } catch (err) {
-        if (aborted() || (err as Error)?.name === "AbortError") return;
-        setStatus("error");
-        setErrorMessage("Could not reach the server.");
-        return;
-      }
-
-      if (aborted()) return;
-
-      setSummary(snapshotSummary);
-      setForbiddenPlaylists(snapshotSummary.forbiddenPlaylists ?? {});
-
-      if (!snapshotSummary.hasSnapshot) {
-        setStatus("empty");
-        // Auto-start the sync loop once; the user only sees progress.
-        if (!autoSyncRef.current) {
-          autoSyncRef.current = true;
-          void runSync();
-        }
-        return;
-      }
-
-      setStatus("ready");
-      setFlatTotal(snapshotSummary.trackTotal ?? 0);
-      setTracksLoading(true);
-
-      // Load the flat, de-duplicated Everything list page by page: page 0
-      // paints immediately, the remaining pages are fetched in small ordered
-      // batches (a handful of calls total).
-      try {
-        const fetchPage = async (
-          offset: number
-        ): Promise<SnapshotTracksPage | "expired" | null> => {
-          const res = await fetch(
-            `/api/spotify/snapshot/tracks?offset=${offset}&limit=${TRACKS_PAGE_LIMIT}`,
-            { cache: "no-store", signal }
-          );
-          if (res.status === 401) return "expired";
-          if (!res.ok) return null;
-          return (await res.json()) as SnapshotTracksPage;
-        };
-
-        const first = await fetchPage(0);
-        if (aborted()) return;
-        if (first === "expired") {
-          setStatus("expired");
-          return;
-        }
-        if (first) {
-          setFlatTracks(first.items);
-          setFlatTotal(first.total);
-          if (first.hasMore && first.items.length > 0) {
-            const pageCount = Math.ceil(first.total / TRACKS_PAGE_LIMIT);
-            const offsets: number[] = [];
-            for (let p = 1; p < pageCount; p++) {
-              offsets.push(p * TRACKS_PAGE_LIMIT);
-            }
-            for (
-              let i = 0;
-              i < offsets.length;
-              i += TRACKS_PAGE_CONCURRENCY
-            ) {
-              const batch = offsets.slice(i, i + TRACKS_PAGE_CONCURRENCY);
-              const pages = await Promise.all(batch.map((o) => fetchPage(o)));
-              if (aborted()) return;
-              if (pages.some((pg) => pg === "expired")) {
-                setStatus("expired");
-                return;
-              }
-              for (const pg of pages) {
-                if (pg && pg !== "expired" && pg.items.length > 0) {
-                  setFlatTracks((prev) => [...prev, ...pg.items]);
-                }
-              }
-            }
-          }
-        }
-      } catch (err) {
-        if (aborted() || (err as Error)?.name === "AbortError") return;
-        /* keep whatever pages loaded */
-      } finally {
-        if (!aborted()) setTracksLoading(false);
-      }
-    }
-
-    void load();
-
-    return () => controller.abort();
-  }, [reloadTick, runSync]);
-
-  // ── Lazy track chunks for expanded albums / playlists ─────────────────────
-  const ensureAlbumTracks = useCallback(async (albumId: string) => {
-    setLoadingAlbums((prev) => ({ ...prev, [albumId]: true }));
-    try {
-      const res = await fetch(
-        `/api/spotify/snapshot/album-tracks?ids=${encodeURIComponent(albumId)}`,
-        { cache: "no-store" }
-      );
-      if (res.status === 401) {
-        setStatus("expired");
-        return;
-      }
-      if (res.ok) {
-        const body = (await res.json()) as {
-          tracksByAlbum?: Record<string, ReaderTrack[]>;
-        };
-        const tracks = body.tracksByAlbum?.[albumId] ?? [];
-        setAlbumTracks((prev) => ({ ...prev, [albumId]: tracks }));
-      } else {
-        setAlbumTracks((prev) => ({ ...prev, [albumId]: [] }));
-      }
-    } catch {
-      setAlbumTracks((prev) => ({ ...prev, [albumId]: [] }));
-    } finally {
-      setLoadingAlbums((prev) => {
-        const next = { ...prev };
-        delete next[albumId];
-        return next;
-      });
-    }
-  }, []);
-
-  const ensurePlaylistTracks = useCallback(async (playlistId: string) => {
-    setLoadingPlaylists((prev) => ({ ...prev, [playlistId]: true }));
-    try {
-      const res = await fetch(
-        `/api/spotify/snapshot/playlist-tracks?ids=${encodeURIComponent(playlistId)}`,
-        { cache: "no-store" }
-      );
-      if (res.status === 401) {
-        setStatus("expired");
-        return;
-      }
-      if (res.ok) {
-        const body = (await res.json()) as {
-          tracksByPlaylist?: Record<string, ReaderTrack[]>;
-          forbidden?: Record<string, true>;
-        };
-        if (body.forbidden?.[playlistId]) {
-          setForbiddenPlaylists((prev) => ({ ...prev, [playlistId]: true }));
-          setPlaylistTracks((prev) => ({ ...prev, [playlistId]: [] }));
-        } else {
-          const tracks = body.tracksByPlaylist?.[playlistId] ?? [];
-          setPlaylistTracks((prev) => ({ ...prev, [playlistId]: tracks }));
-        }
-      } else {
-        setPlaylistTracks((prev) => ({ ...prev, [playlistId]: [] }));
-      }
-    } catch {
-      setPlaylistTracks((prev) => ({ ...prev, [playlistId]: [] }));
-    } finally {
-      setLoadingPlaylists((prev) => {
-        const next = { ...prev };
-        delete next[playlistId];
-        return next;
-      });
-    }
-  }, []);
-
-  const toggleAlbum = (albumId: string) => {
-    const nextOpen = !expandedAlbums[albumId];
-    setExpandedAlbums((prev) => ({ ...prev, [albumId]: nextOpen }));
-    if (
-      nextOpen &&
-      albumTracks[albumId] === undefined &&
-      !loadingAlbums[albumId]
-    ) {
-      void ensureAlbumTracks(albumId);
-    }
-  };
-
-  const togglePlaylist = (playlistId: string) => {
-    const nextOpen = !expandedPlaylists[playlistId];
-    setExpandedPlaylists((prev) => ({ ...prev, [playlistId]: nextOpen }));
-    const forbidden =
-      !!forbiddenPlaylists[playlistId] ||
-      !!summary?.forbiddenPlaylists?.[playlistId];
-    if (
-      nextOpen &&
-      !forbidden &&
-      playlistTracks[playlistId] === undefined &&
-      !loadingPlaylists[playlistId]
-    ) {
-      void ensurePlaylistTracks(playlistId);
-    }
-  };
-
-  const counts = summary?.counts ?? {
-    liked: 0,
-    albums: 0,
-    playlists: 0,
-    artists: 0,
-    recent: 0,
-  };
-  const albums = summary?.albums ?? [];
-  const playlists = summary?.playlists ?? [];
-  const artists = summary?.artists ?? [];
-  const recent = summary?.recent ?? [];
-  const albumTrackCounts = summary?.albumTrackCounts ?? {};
-  const playlistTrackCounts = summary?.playlistTrackCounts ?? {};
-
-  const q = search.trim().toLowerCase();
-  const matches = useCallback(
-    (hay: string) => !q || hay.toLowerCase().includes(q),
-    [q]
-  );
-
-  // Flat, de-duplicated list — already de-duped server-side in the snapshot.
-  const everythingTracks = flatTracks;
-
-  const filteredEverything = useMemo(
-    () =>
-      everythingTracks.filter((t) =>
-        matches(`${t.name} ${t.artist} ${t.album}`)
-      ),
-    [everythingTracks, matches]
-  );
-
-  const filteredAlbums = useMemo(
-    () => albums.filter((a) => matches(`${a.name} ${a.artist}`)),
-    [albums, matches]
-  );
-  const filteredPlaylists = useMemo(
-    () =>
-      playlists.filter((p) => matches(`${p.name} ${p.owner ?? ""}`)),
-    [playlists, matches]
-  );
-  const filteredArtists = useMemo(
-    () => artists.filter((a) => matches(`${a.name} ${a.genres.join(" ")}`)),
-    [artists, matches]
-  );
-  const filteredRecent = useMemo(
-    () =>
-      recent.filter((t) => matches(`${t.name} ${t.artist} ${t.album}`)),
-    [recent, matches]
-  );
-
-  const showMore = useCallback(() => setVisibleCount((n) => n + PAGE_CHUNK), []);
-
-  // ── Session expired state ────────────────────────────────────────────────
-  if (status === "expired") {
-    return (
-      <div className="flex items-center justify-center p-6 min-h-[60vh]">
-        <div className="w-full max-w-md rounded-2xl bg-warning/[0.06] border border-warning/30 p-6 flex flex-col items-center gap-4 text-center">
-          <AlertCircle size={28} className="text-warning" />
-          <div>
-            <h1 className="text-lg font-semibold text-cream">
-              Spotify session expired
-            </h1>
-            <p className="text-sm text-cream/50 mt-1">
-              Your Spotify token couldn&apos;t be refreshed. Reconnect to load
-              your Spotify library.
-            </p>
-          </div>
-          <a
-            href="/api/spotify/auth"
-            className="inline-flex items-center justify-center gap-2 h-11 px-5 rounded-xl bg-spotify text-base text-sm font-semibold hover:bg-spotify-hover transition-colors"
-          >
-            Reconnect Spotify
-          </a>
-        </div>
-      </div>
+  // Filter tracks.
+  // When showing both albums and tracks, hide tracks that belong to a
+  // displayed album — they're already visible inside the album row.
+  //
+  // Star filter behavior depends on the trackLevelStars toggle:
+  // - trackLevelStars=true (default): tracks are filtered by their own
+  //   star rating. A 4-star track inside a 3-star album shows up when
+  //   the filter is 4+ (the album is hidden, the track shows standalone).
+  // - trackLevelStars=false: tracks inherit their album's star rating
+  //   for filtering. A 4-star track inside a 3-star album is hidden when
+  //   the filter is 4+ (because the album doesn't match).
+  const filteredTracks = useMemo(() => {
+    const q = filters.search.trim().toLowerCase();
+    const albumSpotifyIds = new Set(
+      showAlbums ? filteredAlbums.map((a) => a.spotify_id).filter(Boolean) : []
     );
-  }
+    // When trackLevelStars is false, build a map of album spotify_id → album stars
+    // so we can check the album's star rating for tracks that don't have their own.
+    const albumStarsBySpotifyId = new Map<string, number | null>();
+    if (!filters.trackLevelStars) {
+      for (const a of albums) {
+        if (a.spotify_id) albumStarsBySpotifyId.set(a.spotify_id, a.stars);
+      }
+    }
+    return tracks
+      .filter((t) => {
+        if (showAlbums && t.album_spotify_id && albumSpotifyIds.has(t.album_spotify_id)) {
+          return false;
+        }
+        if (filters.favoritesOnly && !t.is_favorite) return false;
+        if (q) {
+          const hay = `${t.title} ${t.artist} ${t.album_title ?? ""}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        // Genre tri-state filter
+        const tGenreIds = (t.genres ?? []).map((g) => g.id);
+        if (genreIncludeIds) {
+          if (!tGenreIds.some((id) => genreIncludeIds.has(id))) return false;
+        }
+        if (genreExcludeIds) {
+          if (tGenreIds.some((id) => genreExcludeIds.has(id))) return false;
+        }
+        // Mood tri-state filter
+        const tMoodIds = (t.moods ?? []).map((m) => m.id);
+        if (moodIncludeIds) {
+          if (!tMoodIds.some((id) => moodIncludeIds.has(id))) return false;
+        }
+        if (moodExcludeIds) {
+          if (tMoodIds.some((id) => moodExcludeIds.has(id))) return false;
+        }
+        if (filters.stars === "unrated") {
+          // When trackLevelStars is false, "unrated" means the album is unrated
+          if (!filters.trackLevelStars && t.album_spotify_id) {
+            const albumStars = albumStarsBySpotifyId.get(t.album_spotify_id);
+            if (albumStars !== undefined && albumStars !== null) return false;
+          } else {
+            if (t.stars !== null) return false;
+          }
+        } else if (typeof filters.stars === "number") {
+          if (!filters.trackLevelStars && t.album_spotify_id) {
+            // Use the album's star rating instead of the track's
+            const albumStars = albumStarsBySpotifyId.get(t.album_spotify_id);
+            if (albumStars === undefined) {
+              // Album not found — fall back to track's own stars
+              if (t.stars === null || t.stars < filters.stars) return false;
+            } else {
+              if (albumStars === null || albumStars < filters.stars) return false;
+            }
+          } else {
+            if (t.stars === null || t.stars < filters.stars) return false;
+          }
+        }
+        // Duration filter (seconds)
+        if (t.duration_ms) {
+          const durSec = t.duration_ms / 1000;
+          if (filters.minDuration !== null && durSec < filters.minDuration) return false;
+          if (filters.maxDuration !== null && durSec > filters.maxDuration) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => sortTracks(a, b, filters.sort, filters.sortDirection));
+  }, [tracks, filters, genreIncludeIds, genreExcludeIds, moodIncludeIds, moodExcludeIds, showAlbums, filteredAlbums, albums]);
 
-  if (status === "loading") {
+  // Merge filtered albums and tracks into a single sorted list.
+  // Tracks belonging to a displayed album are already hidden by
+  // filteredTracks (the dedup logic above), so we just concatenate.
+  const unifiedList = useMemo(() => {
+    const items: UnifiedItem[] = [];
+    if (showAlbums) {
+      for (const a of filteredAlbums) items.push({ kind: "album", album: a });
+    }
+    if (showTracks) {
+      for (const t of filteredTracks) items.push({ kind: "track", track: t });
+    }
+    items.sort((a, b) => sortUnified(a, b, filters.sort, filters.sortDirection));
+    return items;
+  }, [showAlbums, showTracks, filteredAlbums, filteredTracks, filters.sort, filters.sortDirection]);
+
+  // Paginate the unified list. Only the current page slice is rendered,
+  // which keeps filter toggles instant even with 1700+ items.
+  const unifiedPageCount = Math.max(1, Math.ceil(unifiedList.length / pageSize));
+  const safeUnifiedPage = Math.min(unifiedPage, unifiedPageCount - 1);
+  const pagedItems = useMemo(
+    () =>
+      unifiedList.slice(
+        safeUnifiedPage * pageSize,
+        safeUnifiedPage * pageSize + pageSize
+      ),
+    [unifiedList, safeUnifiedPage, pageSize]
+  );
+
+  // Mutation helpers.
+  const rateTrack = useCallback(async (trackId: string, stars: number | null) => {
+    await fetch(`/api/tracks/${trackId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ stars }),
+    });
+    setTracks((prev) =>
+      prev.map((t) => (t.id === trackId ? { ...t, stars } : t))
+    );
+    // Keep cache in sync with optimistic local state.
+    writeCache({
+      ts: Date.now(),
+      tracks: tracks.map((t) => (t.id === trackId ? { ...t, stars } : t)),
+      albums,
+      genres,
+      moods,
+    });
+  }, [tracks, albums, genres, moods]);
+
+  const toggleTrackFavorite = useCallback(
+    async (trackId: string, value: boolean) => {
+      // Optimistic update — flip the heart immediately
+      const nextTracks = tracks.map((t) =>
+        t.id === trackId ? { ...t, is_favorite: value } : t
+      );
+      setTracks(nextTracks);
+      try {
+        await fetch(`/api/tracks/${trackId}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ is_favorite: value }),
+        });
+        writeCache({ ts: Date.now(), tracks: nextTracks, albums, genres, moods });
+      } catch {
+        // Revert on failure
+        const reverted = tracks.map((t) =>
+          t.id === trackId ? { ...t, is_favorite: !value } : t
+        );
+        setTracks(reverted);
+        writeCache({ ts: Date.now(), tracks: reverted, albums, genres, moods });
+      }
+    },
+    [tracks, albums, genres, moods]
+  );
+
+  const rateAlbum = useCallback(async (albumId: string, stars: number | null) => {
+    await fetch(`/api/albums/${albumId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ stars }),
+    });
+    setAlbums((prev) =>
+      prev.map((a) => (a.id === albumId ? { ...a, stars } : a))
+    );
+  }, []);
+
+  const toggleAlbumFavorite = useCallback(
+    async (albumId: string, value: boolean) => {
+      // Optimistic update
+      const nextAlbums = albums.map((a) =>
+        a.id === albumId ? { ...a, is_favorite: value } : a
+      );
+      setAlbums(nextAlbums);
+      try {
+        await fetch(`/api/albums/${albumId}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ is_favorite: value }),
+        });
+        writeCache({ ts: Date.now(), tracks, albums: nextAlbums, genres, moods });
+      } catch {
+        // Revert on failure
+        const reverted = albums.map((a) =>
+          a.id === albumId ? { ...a, is_favorite: !value } : a
+        );
+        setAlbums(reverted);
+        writeCache({ ts: Date.now(), tracks, albums: reverted, genres, moods });
+      }
+    },
+    [tracks, albums, genres, moods]
+  );
+
+  // Remove a deleted track from local state + cache. The actual DELETE API
+  // call is made by the detail modal (TrackDetailModal.handleDelete), which
+  // only invokes this callback on res.ok. This function must NOT re-call the
+  // API — a second DELETE would 404 (already deleted) and the early return
+  // would prevent the state update, leaving the item stuck in the UI.
+  const deleteTrack = useCallback(
+    (trackId: string) => {
+      setTracks((prev) => {
+        const next = prev.filter((t) => t.id !== trackId);
+        writeCache({ ts: Date.now(), tracks: next, albums, genres, moods });
+        return next;
+      });
+    },
+    [albums, genres, moods]
+  );
+
+  // Remove a deleted album from local state + cache. The actual DELETE API
+  // call is made by AlbumDetailModal.handleDelete, which only invokes this
+  // callback on res.ok. Same rationale as deleteTrack above.
+  const deleteAlbum = useCallback(
+    (albumId: string) => {
+      setAlbums((prev) => {
+        const next = prev.filter((a) => a.id !== albumId);
+        writeCache({ ts: Date.now(), tracks, albums: next, genres, moods });
+        return next;
+      });
+    },
+    [tracks, genres, moods]
+  );
+
+  // Track detail modal save — PATCH track metadata, then sync tags.
+  const handleTrackSave = useCallback(
+    async (updates: {
+      id: string;
+      title?: string;
+      artist?: string;
+      album_title?: string | null;
+      musical_key?: string | null;
+      notes?: string | null;
+      stars?: number | null;
+      is_favorite?: boolean;
+      genreIds: string[];
+      moodIds: string[];
+    }) => {
+      const trackId = updates.id;
+      const patchBody: Record<string, unknown> = {};
+      for (const k of [
+        "title",
+        "artist",
+        "album_title",
+        "musical_key",
+        "notes",
+        "stars",
+        "is_favorite",
+      ] as const) {
+        if (updates[k] !== undefined) patchBody[k] = updates[k];
+      }
+      // Always send album_title/musical_key/notes so empty strings persist
+      if (updates.album_title !== undefined) patchBody.album_title = updates.album_title;
+      if (updates.musical_key !== undefined) patchBody.musical_key = updates.musical_key;
+      if (updates.notes !== undefined) patchBody.notes = updates.notes;
+
+      await Promise.all([
+        Object.keys(patchBody).length > 0
+          ? fetch(`/api/tracks/${trackId}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(patchBody),
+            })
+          : Promise.resolve(),
+        fetch(`/api/tracks/${trackId}/tags`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            genreIds: updates.genreIds,
+            moodIds: updates.moodIds,
+          }),
+        }),
+      ]);
+
+      // Refetch the single track to get fresh genres/moods in joined shape.
+      const res = await fetch(`/api/tracks/${trackId}`).then((r) => r.json());
+      const fresh = res.track as Track | undefined;
+      setTracks((prev) => {
+        const next = prev.map((t) => (t.id === trackId ? (fresh ?? t) : t));
+        writeCache({ ts: Date.now(), tracks: next, albums, genres, moods });
+        return next;
+      });
+    },
+    [albums, genres, moods]
+  );
+
+  // Album detail modal save — PATCH album metadata, then sync tags.
+  const handleAlbumSave = useCallback(
+    async (updates: {
+      id: string;
+      title?: string;
+      artist?: string;
+      notes?: string | null;
+      stars?: number | null;
+      is_favorite?: boolean;
+      genreIds: string[];
+      moodIds: string[];
+    }) => {
+      const albumId = updates.id;
+      const patchBody: Record<string, unknown> = {};
+      for (const k of [
+        "title",
+        "artist",
+        "notes",
+        "stars",
+        "is_favorite",
+      ] as const) {
+        if (updates[k] !== undefined) patchBody[k] = updates[k];
+      }
+      if (updates.notes !== undefined) patchBody.notes = updates.notes;
+
+      await Promise.all([
+        Object.keys(patchBody).length > 0
+          ? fetch(`/api/albums/${albumId}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(patchBody),
+            })
+          : Promise.resolve(),
+        fetch(`/api/albums/${albumId}/tags`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            genreIds: updates.genreIds,
+            moodIds: updates.moodIds,
+          }),
+        }),
+      ]);
+
+      const res = await fetch(`/api/albums/${albumId}`).then((r) => r.json());
+      const fresh = res.album as Album | undefined;
+      setAlbums((prev) => {
+        const next = prev.map((a) => (a.id === albumId ? (fresh ?? a) : a));
+        writeCache({ ts: Date.now(), tracks, albums: next, genres, moods });
+        return next;
+      });
+    },
+    [tracks, genres, moods]
+  );
+
+  // Hard refresh + cache bust (used by SyncButton via loadLibrary already,
+  // but expose a clearCache helper for completeness).
+  void clearCache;
+
+  // Show a spinner only on the very first load when we have no data yet.
+  if (loading && tracks.length === 0 && albums.length === 0) {
     return (
       <div className="flex items-center justify-center p-12">
         <Loader2 className="animate-spin text-cream/40" size={24} />
@@ -550,666 +801,213 @@ export default function LibraryPage() {
     );
   }
 
-  if (status === "error") {
+  if (error && tracks.length === 0 && albums.length === 0) {
     return (
-      <div className="p-6 max-w-xl mx-auto">
-        <div className="rounded-2xl bg-warning/10 border border-warning/30 px-5 py-5 text-sm text-warning-light flex flex-col gap-3">
-          <div className="flex items-center gap-2 font-medium">
-            <AlertCircle size={18} />
-            Couldn&apos;t load your Spotify library
-          </div>
-          <div className="text-warning-light/80">{errorMessage}</div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={reload}
-              className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg bg-cream/[0.08] text-cream/80 hover:bg-cream/[0.12] transition-colors"
-            >
-              <RefreshCw size={14} />
-              Retry
-            </button>
-            <a
-              href="/api/spotify/auth"
-              className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg bg-spotify text-base text-sm font-medium hover:bg-spotify-hover transition-colors"
-            >
-              Reconnect Spotify
-            </a>
-          </div>
+      <div className="p-6">
+        <div className="rounded-xl bg-secondary/10 border border-secondary/30 px-4 py-3 text-sm text-secondary-hover">
+          Failed to load library: {error}
         </div>
       </div>
     );
   }
-
-  // ── No snapshot yet — auto-started sync with progress ────────────────────
-  if (status === "empty" || !summary) {
-    return (
-      <div className="flex items-center justify-center p-6 min-h-[60vh]">
-        <div className="w-full max-w-md rounded-2xl bg-cream/[0.03] border border-cream/[0.08] p-6 flex flex-col items-center gap-4 text-center">
-          <div>
-            <h1 className="text-lg font-semibold text-cream">
-              No snapshot yet — Sync your Spotify library
-            </h1>
-            <p className="text-sm text-cream/50 mt-1">
-              The first sync reads your whole library once and stores it. After
-              that, this page loads instantly.
-            </p>
-          </div>
-          {syncing && (
-            <div className="flex items-center gap-2 text-sm text-cream/60">
-              <Loader2 size={14} className="animate-spin" />
-              <span>{syncProgressLabel(syncProgress)}</span>
-            </div>
-          )}
-          {syncError && !syncing && (
-            <div className="text-xs text-warning-light flex items-center gap-1.5">
-              <AlertCircle size={13} />
-              {syncError}
-            </div>
-          )}
-          <button
-            type="button"
-            onClick={() => void runSync()}
-            disabled={syncing}
-            className="inline-flex items-center justify-center gap-2 h-11 px-5 rounded-xl bg-spotify text-base text-sm font-semibold hover:bg-spotify-hover transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
-          >
-            <RefreshCw size={15} className={syncing ? "animate-spin" : ""} />
-            {syncing ? "Syncing…" : "Sync"}
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  const syncedLabel = formatSyncedAt(summary.syncedAt);
 
   return (
     <div className="max-w-6xl mx-auto p-4 sm:p-6 flex flex-col gap-4">
-      {/* Search + Sync + summary counts */}
-      <div className="flex flex-col gap-2">
-        <div className="flex items-center gap-2">
-          <div className="relative flex-1">
-            <Search
-              size={16}
-              className="absolute left-3 top-1/2 -translate-y-1/2 text-cream/30 pointer-events-none"
-            />
-            <input
-              type="search"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search your Spotify…"
-              aria-label="Search your Spotify"
-              className="w-full h-10 pl-9 pr-9 rounded-xl bg-cream/[0.04] border border-cream/[0.06] text-sm text-cream/90 placeholder:text-cream/30 focus:outline-none focus:border-cream/20 transition-colors"
-            />
-            {search && (
-              <button
-                type="button"
-                onClick={() => setSearch("")}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-cream/30 hover:text-cream/70 transition-colors"
-                aria-label="Clear search"
-              >
-                <X size={15} />
-              </button>
-            )}
-          </div>
-          <button
-            type="button"
-            onClick={() => void runSync()}
-            disabled={syncing}
-            aria-label="Sync Spotify library"
-            title="Sync Spotify library"
-            className="inline-flex items-center justify-center gap-1.5 h-10 px-3.5 rounded-xl bg-cream/[0.06] hover:bg-cream/[0.1] border border-cream/[0.08] text-sm text-cream/80 hover:text-cream transition-colors disabled:opacity-60 disabled:cursor-not-allowed flex-shrink-0"
-          >
-            <RefreshCw size={14} className={syncing ? "animate-spin" : ""} />
-            <span>{syncing ? "Syncing…" : "Sync"}</span>
-          </button>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-cream/50">
-          <span>{counts.liked} liked</span>
-          <span className="text-cream/20">·</span>
-          <span>{counts.albums} albums</span>
-          <span className="text-cream/20">·</span>
-          <span>{counts.playlists} playlists</span>
-          <span className="text-cream/20">·</span>
-          <span>{counts.artists} artists</span>
-          <span className="text-cream/20">·</span>
-          <span>{counts.recent} recently played</span>
-          {syncedLabel && (
-            <>
-              <span className="text-cream/20">·</span>
-              <span className="text-cream/30">Synced {syncedLabel}</span>
-            </>
-          )}
-          {syncing && (
-            <span className="ml-2 inline-flex items-center gap-1.5 text-cream/40">
-              <Loader2 size={11} className="animate-spin" />
-              {syncProgressLabel(syncProgress)}
-            </span>
-          )}
-          {syncError && !syncing && (
-            <span className="ml-2 inline-flex items-center gap-1.5 text-warning-light/80">
-              <AlertCircle size={11} />
-              {syncError}
-            </span>
-          )}
-        </div>
-      </div>
-
-      {/* Tabs */}
-      <div
-        className="flex items-center gap-1 border-b border-cream/[0.06] pb-1 overflow-x-auto"
-        role="tablist"
-        aria-label="Spotify library sections"
-      >
-        {TABS.map((t) => {
-          const active = tab === t.id;
-          return (
+      {/* Header row: search + sync + view mode.
+          Single row at all viewport widths — no flex-wrap. Search is the
+          only flexible element (flex-1 min-w-0); all sibling buttons keep
+          their natural width via flex-shrink-0. */}
+      <div className="flex items-center gap-2 sm:gap-3">
+        {/* Search — the only flexible element. flex-1 + min-w-0 lets it
+            absorb available space and shrink on narrow screens. */}
+        <div className="relative flex-1 min-w-0">
+          <Search
+            size={16}
+            className="absolute left-3 top-1/2 -translate-y-1/2 text-cream/30 pointer-events-none"
+          />
+          <input
+            type="search"
+            value={filters.search}
+            onChange={(e) => updateFilters({ search: e.target.value })}
+            placeholder="Search…"
+            className="w-full h-9 pl-9 pr-9 rounded-xl bg-cream/[0.04] border border-cream/[0.06] text-sm text-cream/90 placeholder:text-cream/30 focus:outline-none focus:border-cream/20 transition-colors"
+          />
+          {filters.search && (
             <button
-              key={t.id}
               type="button"
-              role="tab"
-              aria-selected={active}
-              onClick={() => setTab(t.id)}
-              className={`inline-flex items-center gap-1.5 h-9 px-3 rounded-t-lg text-sm whitespace-nowrap transition-colors flex-shrink-0 ${
-                active
-                  ? "bg-cream/[0.06] text-cream border-b-2 border-spotify"
-                  : "text-cream/50 hover:text-cream/90 hover:bg-cream/[0.03]"
-              }`}
+              onClick={() => updateFilters({ search: "" })}
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-cream/30 hover:text-cream/70 transition-colors"
+              aria-label="Clear search"
             >
-              {t.label}
+              <X size={15} />
             </button>
-          );
-        })}
+          )}
+        </div>
+        <SyncButton onSyncComplete={loadLibrary} variant="header" />
+        <ViewModeSwitch value={view} onChange={setView} />
       </div>
 
-      {/* Everything — flat, searchable list of all tracks */}
-      {tab === "everything" && (
-        <section className="flex flex-col gap-1.5">
-          <div className="text-xs text-cream/40">
-            {(tracksLoading && filteredEverything.length === 0
-              ? flatTotal
-              : filteredEverything.length
-            ).toLocaleString()}{" "}
-            track
-            {(tracksLoading && filteredEverything.length === 0
-              ? flatTotal
-              : filteredEverything.length) === 1
-              ? ""
-              : "s"}
-            {tracksLoading ? " (loading…)" : ""}
-          </div>
-          {filteredEverything.length === 0 ? (
-            <EmptyState
-              label={
-                tracksLoading
-                  ? "Loading tracks from your snapshot…"
-                  : "No tracks match your search."
-              }
-            />
-          ) : (
-            <>
-              {filteredEverything.slice(0, visibleCount).map((t, i) => (
-                <ReaderTrackRow key={t.id} track={t} index={i + 1} />
-              ))}
-              <ShowMore
-                shown={Math.min(visibleCount, filteredEverything.length)}
-                total={filteredEverything.length}
-                onMore={showMore}
-              />
-            </>
-          )}
-        </section>
-      )}
+      <FilterBar
+        filters={filters}
+        onChange={updateFilters}
+        genres={genres}
+        moods={moods}
+        durationMin={durationRange.min}
+        durationMax={durationRange.max}
+      />
 
-      {/* Albums — each expands to its tracks incl. deluxe/bonus */}
-      {tab === "albums" && (
-        <section className="flex flex-col gap-1.5">
-          <div className="text-xs text-cream/40">
-            {filteredAlbums.length.toLocaleString()} album
-            {filteredAlbums.length === 1 ? "" : "s"}
-          </div>
-          {filteredAlbums.length === 0 ? (
-            <EmptyState label="No albums match your search." />
-          ) : (
-            <>
-              {filteredAlbums.slice(0, visibleCount).map((album) => {
-                const expanded = !!expandedAlbums[album.id];
-                const tracks = albumTracks[album.id];
-                const loadingTracks = loadingAlbums[album.id] === true;
-                const storedCount = albumTrackCounts[album.id];
-                return (
-                  <div
-                    key={album.id}
-                    className="rounded-xl bg-cream/[0.02] border border-cream/[0.04] overflow-hidden"
-                  >
-                    <div className="flex items-center gap-3 px-3 py-2.5 hover:bg-cream/[0.04] transition-colors">
-                      <button
-                        type="button"
-                        onClick={() => toggleAlbum(album.id)}
-                        aria-label={
-                          expanded ? "Collapse album" : "Expand album"
-                        }
-                        aria-expanded={expanded}
-                        className="text-cream/40 hover:text-cream/80 transition-colors flex-shrink-0"
-                      >
-                        {expanded ? (
-                          <ChevronDown size={14} />
-                        ) : (
-                          <ChevronRight size={14} />
-                        )}
-                      </button>
-                      <div
-                        className="w-11 h-11 rounded-lg overflow-hidden bg-cream/[0.06] flex-shrink-0 cursor-pointer"
-                        onClick={() => toggleAlbum(album.id)}
-                      >
-                        {album.cover_url ? (
-                          // eslint-disable-next-line @next/next/no-img-element
-                          <img
-                            src={album.cover_url}
-                            alt=""
-                            loading="lazy"
-                            className="w-full h-full object-cover"
-                          />
-                        ) : (
-                          <div className="w-full h-full flex items-center justify-center">
-                            <Disc3 size={18} className="text-cream/20" />
-                          </div>
-                        )}
-                      </div>
-                      <div
-                        className="flex-1 min-w-0 cursor-pointer"
-                        onClick={() => toggleAlbum(album.id)}
-                      >
-                        <div className="text-sm font-medium text-cream/90 truncate">
-                          {album.name}
-                        </div>
-                        <div className="text-xs text-cream/40 truncate">
-                          {album.artist}
-                          {album.release_date
-                            ? ` · ${album.release_date.slice(0, 4)}`
-                            : ""}
-                          {tracks
-                            ? ` · ${tracks.length} tracks`
-                            : storedCount
-                              ? ` · ${storedCount} tracks`
-                              : album.total_tracks
-                                ? ` · ${album.total_tracks} tracks`
-                                : ""}
-                          {album.album_type && album.album_type !== "album"
-                            ? ` · ${album.album_type}`
-                            : ""}
-                        </div>
-                      </div>
-                      <SpotifyLink
-                        href={spotifyOpenUrl("album", album.id)}
-                      />
-                    </div>
-
-                    {expanded && (
-                      <div className="px-3 pb-3 pt-1 border-t border-cream/[0.04] flex flex-col gap-1.5">
-                        {tracks !== undefined ? (
-                          tracks.length === 0 ? (
-                            <FallbackRow
-                              label="No tracks returned for this album."
-                              href={spotifyOpenUrl("album", album.id)}
-                            />
-                          ) : (
-                            tracks.map((t, i) => (
-                              <ReaderTrackRow
-                                key={`${t.id}-${i}`}
-                                track={{
-                                  ...t,
-                                  album: t.album || album.name,
-                                  album_id: t.album_id ?? album.id,
-                                  cover_url: t.cover_url ?? album.cover_url,
-                                }}
-                                index={i + 1}
-                                showCover={false}
-                              />
-                            ))
-                          )
-                        ) : loadingTracks ? (
-                          <div className="flex items-center gap-2 py-3 text-xs text-cream/40">
-                            <Loader2 size={13} className="animate-spin" />
-                            Loading album tracks…
-                          </div>
-                        ) : (
-                          <FallbackRow
-                            label="Album tracks couldn't be listed — open in Spotify to see every track."
-                            href={spotifyOpenUrl("album", album.id)}
-                          />
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-              <ShowMore
-                shown={Math.min(visibleCount, filteredAlbums.length)}
-                total={filteredAlbums.length}
-                onMore={showMore}
-              />
-            </>
-          )}
-        </section>
-      )}
-
-      {/* Playlists — each expands to its tracks */}
-      {tab === "playlists" && (
-        <section className="flex flex-col gap-1.5">
-          <div className="text-xs text-cream/40">
-            {filteredPlaylists.length.toLocaleString()} playlist
-            {filteredPlaylists.length === 1 ? "" : "s"}
-          </div>
-          {filteredPlaylists.length === 0 ? (
-            <EmptyState label="No playlists match your search." />
-          ) : (
-            <>
-              {filteredPlaylists.slice(0, visibleCount).map((pl) => {
-                const expanded = !!expandedPlaylists[pl.id];
-                const tracks = playlistTracks[pl.id];
-                const forbidden = !!forbiddenPlaylists[pl.id];
-                const loadingTracks = loadingPlaylists[pl.id] === true;
-                return (
-                  <div
-                    key={pl.id}
-                    className="rounded-xl bg-cream/[0.02] border border-cream/[0.04] overflow-hidden"
-                  >
-                    <div className="flex items-center gap-3 px-3 py-2.5 hover:bg-cream/[0.04] transition-colors">
-                      <button
-                        type="button"
-                        onClick={() => togglePlaylist(pl.id)}
-                        aria-label={
-                          expanded ? "Collapse playlist" : "Expand playlist"
-                        }
-                        aria-expanded={expanded}
-                        className="text-cream/40 hover:text-cream/80 transition-colors flex-shrink-0"
-                      >
-                        {expanded ? (
-                          <ChevronDown size={14} />
-                        ) : (
-                          <ChevronRight size={14} />
-                        )}
-                      </button>
-                      <div
-                        className="w-11 h-11 rounded-lg overflow-hidden bg-cream/[0.06] flex-shrink-0 cursor-pointer"
-                        onClick={() => togglePlaylist(pl.id)}
-                      >
-                        {pl.cover_url ? (
-                          // eslint-disable-next-line @next/next/no-img-element
-                          <img
-                            src={pl.cover_url}
-                            alt=""
-                            loading="lazy"
-                            className="w-full h-full object-cover"
-                          />
-                        ) : (
-                          <div className="w-full h-full flex items-center justify-center">
-                            <ListMusic size={18} className="text-cream/20" />
-                          </div>
-                        )}
-                      </div>
-                      <div
-                        className="flex-1 min-w-0 cursor-pointer"
-                        onClick={() => togglePlaylist(pl.id)}
-                      >
-                        <div className="text-sm font-medium text-cream/90 truncate">
-                          {pl.name}
-                        </div>
-                        <div className="text-xs text-cream/40 truncate">
-                          {playlistTrackCounts[pl.id] ?? pl.track_count} tracks
-                          {pl.owner ? ` · by ${pl.owner}` : ""}
-                          {pl.public ? "" : " · Private"}
-                        </div>
-                      </div>
-                      <SpotifyLink
-                        href={spotifyOpenUrl("playlist", pl.id)}
-                      />
-                    </div>
-
-                    {expanded && (
-                      <div className="px-3 pb-3 pt-1 border-t border-cream/[0.04] flex flex-col gap-1.5">
-                        {forbidden ? (
-                          <FallbackRow
-                            label="Spotify doesn't expose tracks for this playlist (followed playlist)."
-                            href={spotifyOpenUrl("playlist", pl.id)}
-                          />
-                        ) : tracks !== undefined ? (
-                          tracks.length === 0 ? (
-                            <FallbackRow
-                              label="No tracks returned for this playlist."
-                              href={spotifyOpenUrl("playlist", pl.id)}
-                            />
-                          ) : (
-                            tracks.map((t, i) => (
-                              <ReaderTrackRow
-                                key={`${t.id}-${i}`}
-                                track={t}
-                                index={i + 1}
-                              />
-                            ))
-                          )
-                        ) : loadingTracks ? (
-                          <div className="flex items-center gap-2 py-3 text-xs text-cream/40">
-                            <Loader2 size={13} className="animate-spin" />
-                            Loading playlist tracks…
-                          </div>
-                        ) : (
-                          <FallbackRow
-                            label="Playlist tracks couldn't be listed — open in Spotify to see every track."
-                            href={spotifyOpenUrl("playlist", pl.id)}
-                          />
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-              <ShowMore
-                shown={Math.min(visibleCount, filteredPlaylists.length)}
-                total={filteredPlaylists.length}
-                onMore={showMore}
-              />
-            </>
-          )}
-        </section>
-      )}
-
-      {/* Followed artists */}
-      {tab === "artists" && (
-        <section className="flex flex-col gap-1.5">
-          <div className="text-xs text-cream/40">
-            {filteredArtists.length.toLocaleString()} artist
-            {filteredArtists.length === 1 ? "" : "s"}
-          </div>
-          {filteredArtists.length === 0 ? (
-            <EmptyState label="No followed artists match your search." />
-          ) : (
-            <>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5">
-                {filteredArtists.slice(0, visibleCount).map((artist) => (
-                  <div
-                    key={artist.id}
-                    className="flex items-center gap-3 px-3 py-2.5 rounded-xl bg-cream/[0.02] hover:bg-cream/[0.05] border border-cream/[0.04] transition-colors"
-                  >
-                    <div className="w-10 h-10 rounded-full overflow-hidden bg-cream/[0.06] flex-shrink-0">
-                      {artist.image_url ? (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img
-                          src={artist.image_url}
-                          alt=""
-                          loading="lazy"
-                          className="w-full h-full object-cover"
-                        />
-                      ) : (
-                        <div className="w-full h-full flex items-center justify-center">
-                          <Users size={16} className="text-cream/20" />
-                        </div>
-                      )}
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <div className="text-sm font-medium text-cream/90 truncate">
-                        {artist.name}
-                      </div>
-                      <div className="text-xs text-cream/40 truncate">
-                        {artist.genres.slice(0, 3).join(", ")}
-                        {artist.genres.length > 0 && artist.followers > 0
-                          ? " · "
-                          : ""}
-                        {artist.followers > 0
-                          ? `${artist.followers.toLocaleString()} followers`
-                          : ""}
-                      </div>
-                    </div>
-                    <SpotifyLink href={spotifyOpenUrl("artist", artist.id)} />
-                  </div>
-                ))}
-              </div>
-              <ShowMore
-                shown={Math.min(visibleCount, filteredArtists.length)}
-                total={filteredArtists.length}
-                onMore={showMore}
-              />
-            </>
-          )}
-        </section>
-      )}
-
-      {/* Recently played */}
-      {tab === "recent" && (
-        <section className="flex flex-col gap-1.5">
-          <div className="text-xs text-cream/40">
-            {filteredRecent.length.toLocaleString()} recently played
-          </div>
-          {filteredRecent.length === 0 ? (
-            <EmptyState label="No recently played tracks match your search." />
-          ) : (
-            <>
-              {filteredRecent.slice(0, visibleCount).map((t, i) => (
-                <ReaderTrackRow
-                  key={`${t.id}-${t.played_at}-${i}`}
-                  track={t}
-                  playedAt={t.played_at}
-                />
-              ))}
-              <ShowMore
-                shown={Math.min(visibleCount, filteredRecent.length)}
-                total={filteredRecent.length}
-                onMore={showMore}
-              />
-            </>
-          )}
-        </section>
-      )}
-    </div>
-  );
-}
-
-// ── Reader row components ────────────────────────────────────────────────────
-
-function SpotifyLink({
-  href,
-  label = "Open in Spotify",
-}: {
-  href: string;
-  label?: string;
-}) {
-  return (
-    <a
-      href={href}
-      target="_blank"
-      rel="noopener"
-      onClick={(e) => e.stopPropagation()}
-      aria-label={label}
-      title={label}
-      className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-cream/[0.06] hover:bg-spotify/20 border border-cream/[0.06] hover:border-spotify/40 text-xs text-cream/70 hover:text-cream transition-colors flex-shrink-0"
-    >
-      <ExternalLink size={13} />
-      <span className="hidden sm:inline">{label}</span>
-    </a>
-  );
-}
-
-function ReaderTrackRow({
-  track,
-  index,
-  showCover = true,
-  playedAt,
-}: {
-  track: ReaderTrack;
-  index?: number;
-  showCover?: boolean;
-  playedAt?: string;
-}) {
-  return (
-    <div className="flex items-center gap-3 px-3 py-2 rounded-xl bg-cream/[0.02] hover:bg-cream/[0.05] border border-cream/[0.04] transition-colors">
-      {index != null && (
-        <span className="w-5 flex-shrink-0 text-right text-xs text-cream/30 tabular-nums select-none">
-          {index}
-        </span>
-      )}
-      {showCover && (
-        <div className="w-10 h-10 flex-shrink-0 rounded-lg overflow-hidden bg-cream/[0.06]">
-          {track.cover_url ? (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img
-              src={track.cover_url}
-              alt=""
-              loading="lazy"
-              className="w-full h-full object-cover"
-            />
-          ) : (
-            <div className="w-full h-full flex items-center justify-center">
-              <Music size={14} className="text-cream/20" />
-            </div>
-          )}
-        </div>
-      )}
-      <div className="flex-1 min-w-0">
-        <div className="text-sm text-cream/90 truncate">
-          {track.name || "Untitled"}
-        </div>
-        <div className="text-xs text-cream/40 truncate">
-          {track.artist}
-          {track.album ? ` · ${track.album}` : ""}
-          {playedAt ? ` · played ${formatPlayedAt(playedAt)}` : ""}
-        </div>
+      {/* Summary */}
+      <div className="flex items-center gap-4 text-xs text-cream/40">
+        <span>{filteredTracks.length} tracks</span>
+        <span>{filteredAlbums.length} albums</span>
       </div>
-      <span className="hidden sm:inline text-xs text-cream/30 tabular-nums flex-shrink-0">
-        {formatDuration(track.duration_ms)}
-      </span>
-      <SpotifyLink href={spotifyOpenUrl("track", track.id)} />
+
+      {/* Unified list — albums and tracks interleaved in sort order */}
+      <section className="flex flex-col gap-2">
+        <motion.div
+          initial="hidden"
+          animate="visible"
+          variants={{
+            hidden: {},
+            visible: { transition: { staggerChildren: 0.015 } },
+          }}
+          className="flex flex-col gap-1.5"
+        >
+          {pagedItems.length === 0 ? (
+            <EmptyState label="No items match your filters." />
+          ) : (
+            pagedItems.map((item, i) => (
+              <motion.div
+                key={item.kind === "album" ? `a-${item.album.id}` : `t-${item.track.id}`}
+                variants={{
+                  hidden: { opacity: 0, y: 6 },
+                  visible: { opacity: 1, y: 0 },
+                }}
+              >
+                {item.kind === "album" ? (
+                  <AlbumRow
+                    album={item.album}
+                    tracks={
+                      item.album.spotify_id
+                        ? tracksByAlbum.get(item.album.spotify_id) ?? []
+                        : item.album.tracks ?? []
+                    }
+                    onRate={(s) => rateAlbum(item.album.id, s)}
+                    onToggleFavorite={(v) => toggleAlbumFavorite(item.album.id, v)}
+                    onRateTrack={(tid, s) => rateTrack(tid, s)}
+                    onToggleTrackFavorite={(tid, v) =>
+                      toggleTrackFavorite(tid, v)
+                    }
+                    onOpenTrackDetail={(tid) => {
+                      const t = tracks.find((x) => x.id === tid) ?? null;
+                      setEditingTrack(t);
+                    }}
+                    onOpenAlbumDetail={() => setEditingAlbum(item.album)}
+                  />
+                ) : (
+                  <TrackRow
+                    track={item.track}
+                    displayNumber={view === "tracks" ? safeUnifiedPage * pageSize + i + 1 : undefined}
+                    showLikedBadge={false}
+                    onRate={(s) => rateTrack(item.track.id, s)}
+                    onToggleFavorite={(v) => toggleTrackFavorite(item.track.id, v)}
+                    onOpenDetail={() => setEditingTrack(item.track)}
+                  />
+                )}
+              </motion.div>
+            ))
+          )}
+        </motion.div>
+
+        {unifiedPageCount > 1 && (
+          <Pagination
+            page={safeUnifiedPage}
+            pageCount={unifiedPageCount}
+            total={unifiedList.length}
+            pageSize={pageSize}
+            onChange={setUnifiedPage}
+          />
+        )}
+      </section>
+
+      {/* Track detail modal */}
+      <TrackDetailModal
+        track={editingTrack}
+        genres={genres}
+        moods={moods}
+        onClose={() => setEditingTrack(null)}
+        onSave={async (updates) => {
+          await handleTrackSave(updates);
+          // Also reflect updated state in the editing track reference so
+          // re-render uses the new data; the parent setTracks above handles
+          // the canonical state.
+        }}
+        // Only allow deleting tracks the user individually saved (liked
+        // songs). Album tracks that aren't liked aren't individually saved
+        // in the library, so there's nothing to delete — removing the whole
+        // album is the way to drop them.
+        onDelete={
+          editingTrack?.is_liked
+            ? (trackId: string) => deleteTrack(trackId)
+            : undefined
+        }
+      />
+
+      {/* Album detail modal */}
+      <AlbumDetailModal
+        album={editingAlbum}
+        genres={genres}
+        moods={moods}
+        onClose={() => setEditingAlbum(null)}
+        onSave={handleAlbumSave}
+        onDelete={(albumId: string) => deleteAlbum(albumId)}
+      />
     </div>
   );
 }
 
-function FallbackRow({ label, href }: { label: string; href: string }) {
-  return (
-    <div className="flex items-center justify-between gap-3 px-3 py-3 rounded-xl bg-cream/[0.02] border border-cream/[0.04]">
-      <span className="text-xs text-cream/40">{label}</span>
-      <SpotifyLink href={href} />
-    </div>
-  );
-}
-
-function ShowMore({
-  shown,
+function Pagination({
+  page,
+  pageCount,
   total,
-  onMore,
+  pageSize,
+  onChange,
 }: {
-  shown: number;
+  page: number;
+  pageCount: number;
   total: number;
-  onMore: () => void;
+  pageSize: number;
+  onChange: (p: number) => void;
 }) {
-  if (shown >= total) return null;
+  const from = page * pageSize + 1;
+  const to = Math.min(total, (page + 1) * pageSize);
   return (
-    <button
-      type="button"
-      onClick={onMore}
-      className="self-center mt-2 inline-flex items-center gap-1.5 h-9 px-4 rounded-xl bg-cream/[0.04] border border-cream/[0.06] text-xs text-cream/60 hover:bg-cream/[0.08] hover:text-cream/90 transition-colors"
-    >
-      Show more ({total - shown} remaining)
-    </button>
+    <div className="flex items-center justify-between gap-3 py-2 text-xs text-cream/50">
+      <span>
+        {from}–{to} of {total}
+      </span>
+      <div className="flex items-center gap-2">
+        <button
+          onClick={() => onChange(Math.max(0, page - 1))}
+          disabled={page === 0}
+          className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-cream/[0.04] border border-cream/[0.06] hover:bg-cream/[0.08] transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
+          aria-label="Previous page"
+        >
+          <ChevronLeft size={14} />
+        </button>
+        <span className="tabular-nums">
+          {page + 1} / {pageCount}
+        </span>
+        <button
+          onClick={() => onChange(Math.min(pageCount - 1, page + 1))}
+          disabled={page >= pageCount - 1}
+          className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-cream/[0.04] border border-cream/[0.06] hover:bg-cream/[0.08] transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
+          aria-label="Next page"
+        >
+          <ChevronRight size={14} />
+        </button>
+      </div>
+    </div>
   );
 }
 
@@ -1219,4 +1017,64 @@ function EmptyState({ label }: { label: string }) {
       {label}
     </div>
   );
+}
+
+function sortTracks(
+  a: Track,
+  b: Track,
+  key: FilterState["sort"],
+  direction: FilterState["sortDirection"]
+): number {
+  const mul = direction === "asc" ? 1 : -1;
+  switch (key) {
+    case "title":
+      return a.title.localeCompare(b.title) * mul;
+    case "artist":
+      return a.artist.localeCompare(b.artist) * mul;
+    case "album":
+      return (a.album_title ?? "").localeCompare(b.album_title ?? "") * mul;
+    case "stars":
+      return ((a.stars ?? 0) - (b.stars ?? 0)) * mul;
+    case "play_count":
+      return (a.play_count_all_time - b.play_count_all_time) * mul;
+    case "added_at":
+      return (new Date(a.added_at).getTime() - new Date(b.added_at).getTime()) * mul;
+    case "last_played_at": {
+      const av = a.last_played_at ? new Date(a.last_played_at).getTime() : 0;
+      const bv = b.last_played_at ? new Date(b.last_played_at).getTime() : 0;
+      return (av - bv) * mul;
+    }
+    case "updated_at": {
+      const av = a.updated_at ? new Date(a.updated_at).getTime() : 0;
+      const bv = b.updated_at ? new Date(b.updated_at).getTime() : 0;
+      return (av - bv) * mul;
+    }
+    default:
+      return 0;
+  }
+}
+
+function sortAlbums(
+  a: Album,
+  b: Album,
+  key: FilterState["sort"],
+  direction: FilterState["sortDirection"]
+): number {
+  const mul = direction === "asc" ? 1 : -1;
+  switch (key) {
+    case "title":
+      return a.title.localeCompare(b.title) * mul;
+    case "artist":
+      return a.artist.localeCompare(b.artist) * mul;
+    case "stars":
+      return ((a.stars ?? 0) - (b.stars ?? 0)) * mul;
+    case "play_count":
+      return 0; // albums have no play count
+    case "added_at":
+      return (new Date(a.added_at).getTime() - new Date(b.added_at).getTime()) * mul;
+    case "last_played_at":
+      return 0;
+    default:
+      return 0;
+  }
 }
