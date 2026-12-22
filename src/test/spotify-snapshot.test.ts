@@ -89,10 +89,14 @@ function playlist(id: string, name = `Playlist ${id}`): ReaderPlaylist {
   };
 }
 
-function json(body: unknown, status = 200): Response {
+function json(
+  body: unknown,
+  status = 200,
+  headers: Record<string, string> = {}
+): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...headers },
   });
 }
 
@@ -149,7 +153,15 @@ function makeFakeStore() {
 }
 
 /** Fake Spotify API: 3 saved albums (a1..a3), 2 playlists (p2 is 403). */
-function mockSpotifyApi(overrides: { failAlbum?: string; expire?: boolean } = {}) {
+function mockSpotifyApi(
+  overrides: {
+    failAlbum?: string;
+    expire?: boolean;
+    /** Album track endpoint answers 429 QUOTA_EXCEEDED (daily quota). */
+    quotaAlbums?: boolean;
+    quotaRetryAfterSec?: string;
+  } = {}
+) {
   const hits: string[] = [];
   globalThis.fetch = (async (input: unknown) => {
     const url =
@@ -237,6 +249,19 @@ function mockSpotifyApi(overrides: { failAlbum?: string; expire?: boolean } = {}
     const albumMatch = url.match(/\/albums\/([^/]+)\/tracks/);
     if (albumMatch) {
       const albumId = albumMatch[1];
+      if (overrides.quotaAlbums) {
+        return json(
+          {
+            error: {
+              status: 429,
+              message: "API rate limit exceeded",
+              reason: "QUOTA_EXCEEDED",
+            },
+          },
+          429,
+          { "retry-after": overrides.quotaRetryAfterSec ?? "7200" }
+        );
+      }
       if (overrides.failAlbum === albumId) {
         return json({ error: "boom" }, 500);
       }
@@ -1074,6 +1099,205 @@ describe("runSnapshotSyncChunk — resumable snapshot sync", () => {
     expect(liked).toHaveLength(120);
     expect(liked[0].id).toBe("l0");
     expect(liked[119].id).toBe("l119");
+  });
+
+  it("finalizes a partial snapshot when Spotify answers 429 QUOTA_EXCEEDED for album tracks", async () => {
+    mockSpotifyApi({ quotaAlbums: true, quotaRetryAfterSec: "7200" });
+    const fake = makeFakeStore();
+    const session = makeSession();
+    const t0 = Date.parse("2026-12-22T19:00:00Z");
+
+    // Call 1: the summary list endpoints still work.
+    const r1 = await runSnapshotSyncChunk({
+      userId: "u1",
+      session,
+      store: fake.store,
+      albumBatch: 5,
+      playlistBatch: 5,
+      concurrency: 2,
+      now: () => t0,
+    });
+    expect(r1).toMatchObject({
+      done: false,
+      phase: "summary",
+      albumTotal: 3,
+      playlistTotal: 2,
+    });
+
+    // Call 2: the album phase hits the quota. The pool stops WITHOUT sleeping
+    // 7200 s, the ids stay pending, the playlist phase still runs, and the
+    // partial snapshot finalizes (done + incomplete, inProgress closed).
+    const r2 = await runSnapshotSyncChunk({
+      userId: "u1",
+      session,
+      store: fake.store,
+      cursor: "continue",
+      albumBatch: 5,
+      playlistBatch: 5,
+      concurrency: 2,
+      now: () => t0 + 1000,
+    });
+    const until = new Date(t0 + 1000 + 7200 * 1000).toISOString();
+    expect(r2).toMatchObject({
+      done: true,
+      phase: "finalize",
+      incomplete: true,
+      pendingAlbums: 3,
+      pendingPlaylists: 0,
+      rateLimitedUntil: until,
+      syncedAt: new Date(t0 + 1000).toISOString(),
+    });
+    const row2 = fake.getRow();
+    expect(row2.syncState).toMatchObject({
+      inProgress: false,
+      pendingAlbums: ["a1", "a2", "a3"],
+      pendingPlaylists: [],
+      rateLimitedUntil: until,
+    });
+    expect(row2.data?.albumTracks).toEqual({});
+    // Playlists still hydrated despite the album quota.
+    expect(row2.data?.playlistTracks.p1.map((t) => t.id)).toEqual([
+      "at-a1-1",
+      "pt-3",
+    ]);
+    expect(row2.data?.forbiddenPlaylists).toEqual({ p2: true });
+    expect(row2.data?.syncedAt).toBe(new Date(t0 + 1000).toISOString());
+
+    // The summary endpoint payload reports the pending album tracks + reset.
+    const summary = buildSnapshotSummary(
+      row2.data,
+      row2.syncedAt,
+      row2.syncState
+    );
+    expect(summary.hasSnapshot).toBe(true);
+    expect(summary.pendingAlbumTracks).toBe(3);
+    expect(summary.rateLimitedUntil).toBe(until);
+    expect(summary.syncInProgress).toBe(false);
+    expect(summary.trackTotal).toBeGreaterThan(0);
+
+    // Call 3: while the window is in the future a new sync skips the album
+    // phase entirely (no Spotify album call) and returns the same window.
+    const hits: string[] = [];
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : (input as Request).url;
+      hits.push(url);
+      return prevFetch(input as Request, init);
+    }) as typeof fetch;
+    const r3 = await runSnapshotSyncChunk({
+      userId: "u1",
+      session,
+      store: fake.store,
+      cursor: null,
+      albumBatch: 5,
+      playlistBatch: 5,
+      concurrency: 2,
+      now: () => t0 + 60_000,
+    });
+    expect(r3).toMatchObject({
+      done: true,
+      incomplete: true,
+      pendingAlbums: 3,
+      rateLimitedUntil: until,
+    });
+    expect(hits.some((u) => u.includes("/albums/"))).toBe(false);
+    expect(fake.getRow().syncState?.pendingAlbums).toEqual(["a1", "a2", "a3"]);
+
+    // Call 4: after the quota resets (now > rateLimitedUntil) the next sync
+    // resumes from pendingAlbums and fills every album track list.
+    globalThis.fetch = prevFetch;
+    mockSpotifyApi();
+    const r4 = await runSnapshotSyncChunk({
+      userId: "u1",
+      session,
+      store: fake.store,
+      cursor: null,
+      albumBatch: 5,
+      playlistBatch: 5,
+      concurrency: 2,
+      now: () => t0 + 7200 * 1000 + 120_000,
+    });
+    expect(r4).toMatchObject({
+      done: true,
+      phase: "finalize",
+      albumDone: 3,
+      albumTotal: 3,
+      pendingAlbums: 0,
+    });
+    expect(r4.incomplete).toBeUndefined();
+    const row4 = fake.getRow();
+    expect(Object.keys(row4.data?.albumTracks ?? {}).sort()).toEqual([
+      "a1",
+      "a2",
+      "a3",
+    ]);
+    expect(row4.syncState).toMatchObject({
+      inProgress: false,
+      pendingAlbums: [],
+      pendingPlaylists: [],
+    });
+    expect(row4.syncState?.rateLimitedUntil).toBeUndefined();
+    const summary4 = buildSnapshotSummary(
+      row4.data,
+      row4.syncedAt,
+      row4.syncState
+    );
+    expect(summary4.pendingAlbumTracks).toBe(0);
+    expect(summary4.rateLimitedUntil).toBeNull();
+  });
+
+  it("retryAlbumTracks overrides an active quota window", async () => {
+    mockSpotifyApi({ quotaAlbums: true, quotaRetryAfterSec: "7200" });
+    const fake = makeFakeStore();
+    const session = makeSession();
+    const t0 = Date.parse("2026-12-22T19:00:00Z");
+
+    await runSnapshotSyncChunk({
+      userId: "u1",
+      session,
+      store: fake.store,
+      albumBatch: 5,
+      playlistBatch: 5,
+      concurrency: 2,
+      now: () => t0,
+    });
+    await runSnapshotSyncChunk({
+      userId: "u1",
+      session,
+      store: fake.store,
+      cursor: "continue",
+      albumBatch: 5,
+      playlistBatch: 5,
+      concurrency: 2,
+      now: () => t0 + 1000,
+    });
+
+    // Force the album phase inside the window → it calls Spotify again, still
+    // quota-limited, and keeps everything pending.
+    const hits: string[] = [];
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : (input as Request).url;
+      hits.push(url);
+      return prevFetch(input as Request, init);
+    }) as typeof fetch;
+    const forced = await runSnapshotSyncChunk({
+      userId: "u1",
+      session,
+      store: fake.store,
+      cursor: null,
+      retryAlbumTracks: true,
+      albumBatch: 5,
+      playlistBatch: 5,
+      concurrency: 2,
+      now: () => t0 + 60_000,
+    });
+    expect(hits.some((u) => u.includes("/albums/"))).toBe(true);
+    expect(forced).toMatchObject({
+      done: true,
+      incomplete: true,
+      pendingAlbums: 3,
+    });
   });
 
   it("normalizes the persisted summary cursor safely", () => {

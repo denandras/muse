@@ -121,6 +121,10 @@ interface MockOptions {
   pagedTracks?: boolean;
   /** Answer the first N sync POSTs with a Cloudflare-style 524. */
   syncHttpFailures?: number;
+  /** Extra fields merged into the snapshot summary response. */
+  summaryOverrides?: Record<string, unknown>;
+  /** Album track lists are not in the snapshot yet (quota pending). */
+  albumTracksMissing?: boolean;
 }
 
 function wantedUrl(input: unknown): string {
@@ -168,7 +172,9 @@ function mockSnapshotApi(options: MockOptions = {}) {
       const noSnapshot =
         options.firstSummaryNoSnapshot && summaryCalls === 1;
       return jsonResponse(
-        noSnapshot ? { ...snapshotSummary(), hasSnapshot: false, syncedAt: null } : snapshotSummary()
+        noSnapshot
+          ? { ...snapshotSummary(), hasSnapshot: false, syncedAt: null }
+          : { ...snapshotSummary(), ...(options.summaryOverrides ?? {}) }
       );
     }
     if (url.startsWith("/api/spotify/snapshot/tracks")) {
@@ -200,6 +206,9 @@ function mockSnapshotApi(options: MockOptions = {}) {
       });
     }
     if (url.startsWith("/api/spotify/snapshot/album-tracks")) {
+      if (options.albumTracksMissing) {
+        return jsonResponse({ tracksByAlbum: {}, missing: ["a1"] });
+      }
       return jsonResponse({
         tracksByAlbum: {
           a1: [
@@ -695,5 +704,105 @@ describe("LibraryPage — snapshot reader", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("shows a calm quota notice with the reset time when album track lists are pending", async () => {
+    mockSnapshotApi({
+      summaryOverrides: {
+        pendingAlbumTracks: 1,
+        rateLimitedUntil: "2024-05-03T14:10:00.000Z",
+      },
+    });
+    render(<LibraryPage />);
+    await screen.findByText("2 liked");
+
+    const notice = await screen.findByRole("status");
+    expect(notice.textContent).toContain(
+      "Spotify quota reached — album track lists are pending (1/1)."
+    );
+    expect(notice.textContent).toMatch(
+      /Spotify resets at \d{2}:\d{2} — press Sync then to fill them in\./
+    );
+    // Calm notice, not an error state.
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText(/Sync failed/i)).toBeNull();
+    // The Everything list still renders from the snapshot.
+    await waitFor(() =>
+      expect(screen.getByText("Playlist Song")).toBeInTheDocument()
+    );
+  });
+
+  it("pressing Sync inside an active quota window returns done+incomplete, keeps the notice and does not loop", async () => {
+    const api = mockSnapshotApi({
+      summaryOverrides: {
+        pendingAlbumTracks: 1,
+        rateLimitedUntil: "2024-05-03T14:10:00.000Z",
+      },
+      syncResponses: [
+        {
+          done: true,
+          phase: "finalize",
+          incomplete: true,
+          pendingAlbums: 1,
+          pendingPlaylists: 0,
+          rateLimitedUntil: "2024-05-03T14:10:00.000Z",
+          albumDone: 0,
+          albumTotal: 1,
+          playlistDone: 2,
+          playlistTotal: 2,
+          syncedAt: "2024-05-02T16:00:00.000Z",
+        },
+      ],
+    });
+    render(<LibraryPage />);
+    await screen.findByText("2 liked");
+    const summaryBefore = api.getSummaryCalls();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Sync Spotify library" })
+    );
+    await waitFor(() => expect(api.getSummaryCalls()).toBe(summaryBefore + 1));
+
+    // One POST (done:true) → the loop stops, the button re-enables and the
+    // notice is still there with the same reset time.
+    expect(api.getSyncAttempts()).toBe(1);
+    expect(
+      screen.getByRole("button", { name: "Sync Spotify library" })
+    ).not.toBeDisabled();
+    const notice = screen.getByRole("status");
+    expect(notice.textContent).toContain("Spotify quota reached");
+    expect(notice.textContent).toMatch(/Spotify resets at \d{2}:\d{2}/);
+    expect(screen.queryByText(/Sync failed/i)).toBeNull();
+  });
+
+  it("shows a pending-quota row (not an error) when an album's track list is missing", async () => {
+    mockSnapshotApi({
+      summaryOverrides: {
+        pendingAlbumTracks: 1,
+        rateLimitedUntil: "2024-05-03T14:10:00.000Z",
+        albumTrackCounts: { a1: 0 },
+      },
+      albumTracksMissing: true,
+    });
+    render(<LibraryPage />);
+    await screen.findByText("2 liked");
+
+    fireEvent.click(screen.getByRole("tab", { name: "Albums" }));
+    await screen.findByText("Alb One");
+    fireEvent.click(screen.getByRole("button", { name: "Expand album" }));
+
+    expect(
+      await screen.findByText(
+        /Track list pending — Spotify quota \(resets \d{2}:\d{2}\)/
+      )
+    ).toBeInTheDocument();
+    expect(
+      screen
+        .getAllByRole("link", { name: "Open in Spotify" })
+        .map((a) => a.getAttribute("href"))
+    ).toContain("https://open.spotify.com/album/a1");
+    // Not the generic error fallback.
+    expect(screen.queryByText(/couldn't be listed/i)).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

@@ -23,6 +23,7 @@ import {
   clearReaderCache,
   READER_CACHE_TTL_MS,
   spotifyGetJson,
+  parseRetryAfterSec,
   SpotifyApiError,
   fetchAllLikedTracks,
   fetchAllSavedAlbums,
@@ -351,6 +352,84 @@ describe("spotifyGetJson", () => {
     await expect(
       spotifyGetJson(session, "https://api.spotify.com/v1/me/following")
     ).rejects.toBeInstanceOf(SpotifyApiError);
+  });
+
+  it("throws immediately on a 429 with a huge Retry-After (no sleep) and exposes retryAfterSec/reason", async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      mockFetch(() => {
+        calls++;
+        return json(
+          {
+            error: {
+              status: 429,
+              message: "API rate limit exceeded",
+              reason: "QUOTA_EXCEEDED",
+            },
+          },
+          429,
+          { "retry-after": "7200" }
+        );
+      });
+      const session = makeSession();
+      const err = await spotifyGetJson(
+        session,
+        "https://api.spotify.com/v1/albums/a1/tracks"
+      ).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(SpotifyApiError);
+      const apiErr = err as SpotifyApiError;
+      expect(apiErr.status).toBe(429);
+      expect(apiErr.retryAfterSec).toBe(7200);
+      expect(apiErr.reason).toBe("QUOTA_EXCEEDED");
+      expect(apiErr.message).toBe("Spotify rate limit (quota exceeded)");
+      expect(calls).toBe(1);
+      // Nothing was scheduled on the fake clock → it never slept.
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("caps the cumulative Retry-After sleep across retries", async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      mockFetch(() => {
+        calls++;
+        return json({ reason: "RATE_LIMITED" }, 429, { "retry-after": "2" });
+      });
+      const session = makeSession();
+      const pending = spotifyGetJson(
+        session,
+        "https://api.spotify.com/v1/me/tracks",
+        { maxRetryWaitMs: 5000 }
+      );
+      const assertion = expect(pending).rejects.toMatchObject({
+        status: 429,
+        retryAfterSec: 2,
+        reason: "RATE_LIMITED",
+      });
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(calls).toBe(2);
+      // Two 2 s waits (4 s) fit the 5 s cap; the third would overflow it.
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(calls).toBe(3);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("parses Retry-After seconds and HTTP dates", () => {
+    expect(parseRetryAfterSec("120")).toBe(120);
+    expect(parseRetryAfterSec("0")).toBe(0);
+    expect(parseRetryAfterSec(null)).toBeNull();
+    expect(parseRetryAfterSec("garbage")).toBeNull();
+    const now = Date.parse("2026-12-22T20:00:00Z");
+    expect(
+      Math.round(parseRetryAfterSec("Tue, 22 Dec 2026 20:10:00 GMT", now) ?? -1)
+    ).toBe(600);
   });
 });
 

@@ -94,6 +94,18 @@ function formatSyncedAt(iso: string | null): string {
   });
 }
 
+/** Local HH:MM for a quota reset time (e.g. "16:10"). */
+function formatResetTime(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString(undefined, {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
+
 function syncProgressLabel(progress: SyncProgress | null): string {
   if (!progress) return "Starting sync…";
   if (progress.label) return progress.label;
@@ -134,6 +146,10 @@ export default function LibraryPage() {
   const [loadingAlbums, setLoadingAlbums] = useState<Record<string, boolean>>(
     {}
   );
+  /** Albums whose track list is not in the snapshot yet (quota pending). */
+  const [pendingAlbumIds, setPendingAlbumIds] = useState<
+    Record<string, boolean>
+  >({});
   const [loadingPlaylists, setLoadingPlaylists] = useState<
     Record<string, boolean>
   >({});
@@ -252,6 +268,7 @@ export default function LibraryPage() {
       setPlaylistTracks({});
       setForbiddenPlaylists({});
       setLoadingAlbums({});
+      setPendingAlbumIds({});
       setLoadingPlaylists({});
 
       let snapshotSummary: SnapshotSummary;
@@ -382,9 +399,15 @@ export default function LibraryPage() {
       if (res.ok) {
         const body = (await res.json()) as {
           tracksByAlbum?: Record<string, ReaderTrack[]>;
+          missing?: string[];
         };
-        const tracks = body.tracksByAlbum?.[albumId] ?? [];
-        setAlbumTracks((prev) => ({ ...prev, [albumId]: tracks }));
+        const tracks = body.tracksByAlbum?.[albumId];
+        if (tracks === undefined || body.missing?.includes(albumId)) {
+          // Not hydrated yet (Spotify quota) — keep it marked pending.
+          setPendingAlbumIds((prev) => ({ ...prev, [albumId]: true }));
+        } else {
+          setAlbumTracks((prev) => ({ ...prev, [albumId]: tracks }));
+        }
       } else {
         setAlbumTracks((prev) => ({ ...prev, [albumId]: [] }));
       }
@@ -442,7 +465,8 @@ export default function LibraryPage() {
     if (
       nextOpen &&
       albumTracks[albumId] === undefined &&
-      !loadingAlbums[albumId]
+      !loadingAlbums[albumId] &&
+      !pendingAlbumIds[albumId]
     ) {
       void ensureAlbumTracks(albumId);
     }
@@ -477,6 +501,12 @@ export default function LibraryPage() {
   const recent = summary?.recent ?? [];
   const albumTrackCounts = summary?.albumTrackCounts ?? {};
   const playlistTrackCounts = summary?.playlistTrackCounts ?? {};
+  const pendingAlbumTracks = summary?.pendingAlbumTracks ?? 0;
+  const albumsTotal = albums.length || counts.albums;
+  const quotaResetAt =
+    summary?.rateLimitedUntil ?? syncProgress?.rateLimitedUntil ?? null;
+  const quotaResetLabel = formatResetTime(quotaResetAt);
+  const resetHint = quotaResetLabel ? ` (resets ${quotaResetLabel})` : "";
 
   const q = search.trim().toLowerCase();
   const matches = useCallback(
@@ -695,6 +725,20 @@ export default function LibraryPage() {
         </div>
       </div>
 
+      {/* Calm quota notice — album track lists still pending after a 429 */}
+      {pendingAlbumTracks > 0 && (
+        <div
+          role="status"
+          className="rounded-xl bg-cream/[0.03] border border-cream/[0.06] px-3.5 py-2.5 text-xs text-cream/60"
+        >
+          Spotify quota reached — album track lists are pending (
+          {`${pendingAlbumTracks}/${albumsTotal}`}).{" "}
+          {quotaResetLabel
+            ? `Spotify resets at ${quotaResetLabel} — press Sync then to fill them in.`
+            : "Press Sync again later to fill them in."}
+        </div>
+      )}
+
       {/* Tabs */}
       <div
         className="flex items-center gap-1 border-b border-cream/[0.06] pb-1 overflow-x-auto"
@@ -873,6 +917,11 @@ export default function LibraryPage() {
                             <Loader2 size={13} className="animate-spin" />
                             Loading album tracks…
                           </div>
+                        ) : pendingAlbumIds[album.id] ? (
+                          <FallbackRow
+                            label={`Track list pending — Spotify quota${resetHint}`}
+                            href={spotifyOpenUrl("album", album.id)}
+                          />
                         ) : (
                           <FallbackRow
                             label="Album tracks couldn't be listed — open in Spotify to see every track."

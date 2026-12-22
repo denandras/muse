@@ -105,6 +105,11 @@ export interface SnapshotSyncState {
   failedAlbums?: string[];
   failedPlaylists?: string[];
   startedAt?: string;
+  /**
+   * ISO timestamp until which Spotify's catalog quota is exhausted (from a
+   * 429 Retry-After). While in the future the album phase is skipped.
+   */
+  rateLimitedUntil?: string;
 }
 
 export interface SnapshotRow {
@@ -138,6 +143,10 @@ export interface SnapshotSummary {
   trackTotal: number;
   syncedAt: string | null;
   syncInProgress: boolean;
+  /** Albums in the snapshot whose track list has not been hydrated yet. */
+  pendingAlbumTracks: number;
+  /** ISO time until which Spotify's quota blocks album-track hydration. */
+  rateLimitedUntil: string | null;
 }
 
 export interface SnapshotTracksPage {
@@ -159,6 +168,12 @@ export interface SyncProgress {
   syncedAt?: string;
   /** Human-readable progress line, e.g. "Reading your library (liked 900/1761)…". */
   label?: string;
+  /** True when the sync finalized without every track list (quota window). */
+  incomplete?: boolean;
+  pendingAlbums: number;
+  pendingPlaylists: number;
+  /** ISO time until which Spotify's quota blocks album-track hydration. */
+  rateLimitedUntil?: string;
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -183,6 +198,23 @@ export const SYNC_CHUNK_BUDGET_MS = 45_000;
 
 /** Offset pages read per summary paging batch (first page + parallel rest). */
 export const SYNC_SUMMARY_BATCH_PAGES = SPOTIFY_PAGE_CONCURRENCY + 1;
+
+/**
+ * A 429 whose Retry-After is at least this long is treated as a daily-quota
+ * window rather than a transient blip: the album/playlist pool stops, the
+ * remaining ids stay pending and the sync finalizes partially.
+ */
+export const SNAPSHOT_QUOTA_MIN_WAIT_SEC = 60;
+
+/** Wait recorded when a quota 429 carries no usable Retry-After. */
+export const SNAPSHOT_QUOTA_FALLBACK_WAIT_SEC = 3600;
+
+/** True when a Spotify error means the daily/catalog quota is exhausted. */
+export function isSpotifyQuotaError(err: unknown): err is SpotifyApiError {
+  if (!(err instanceof SpotifyApiError) || err.status !== 429) return false;
+  if (err.reason === "QUOTA_EXCEEDED") return true;
+  return (err.retryAfterSec ?? 0) >= SNAPSHOT_QUOTA_MIN_WAIT_SEC;
+}
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Pure helpers
@@ -321,6 +353,9 @@ export function normalizeSyncState(raw: unknown): SnapshotSyncState | null {
   const failedPlaylists = arr(r.failedPlaylists);
   if (failedPlaylists.length > 0) state.failedPlaylists = failedPlaylists;
   if (typeof r.startedAt === "string") state.startedAt = r.startedAt;
+  if (typeof r.rateLimitedUntil === "string" && r.rateLimitedUntil.length > 0) {
+    state.rateLimitedUntil = r.rateLimitedUntil;
+  }
   return state;
 }
 
@@ -504,6 +539,9 @@ export function buildSnapshotSummary(
     }
   }
   const flat = assembleFlatTracks(data);
+  const pendingAlbumTracks = (snapshot.albums ?? []).filter(
+    (a) => !Array.isArray(snapshot.albumTracks?.[a.id])
+  ).length;
   return {
     hasSnapshot: Boolean(syncedAt),
     counts: snapshot.counts,
@@ -517,6 +555,8 @@ export function buildSnapshotSummary(
     trackTotal: flat.length,
     syncedAt,
     syncInProgress: syncState?.inProgress === true,
+    pendingAlbumTracks,
+    rateLimitedUntil: syncState?.rateLimitedUntil ?? null,
   };
 }
 
@@ -621,6 +661,11 @@ export interface RunSyncChunkArgs {
   budgetMs?: number;
   /** Offset pages per summary paging batch (default SYNC_SUMMARY_BATCH_PAGES). */
   summaryBatchPages?: number;
+  /**
+   * Ignore an active `rateLimitedUntil` quota window and try the album phase
+   * again (e.g. a manual "Retry album tracks" press right after a quota reset).
+   */
+  retryAlbumTracks?: boolean;
   /** Debug breadcrumb sink (no-op in production paths that do not pass it). */
   log?: (step: string, detail?: unknown) => Promise<void> | void;
 }
@@ -678,14 +723,25 @@ export async function runSnapshotSyncChunk(
     state: row?.syncState ?? null,
   });
   const existingState = normalizeSyncState(row?.syncState);
+  const hasPendingWork = (s: SnapshotSyncState | null) =>
+    !!s && (s.pendingAlbums.length > 0 || s.pendingPlaylists.length > 0);
   const shouldStartFresh =
     args.restart === true ||
     args.cursor === "start" ||
     !existingState ||
-    existingState.inProgress !== true ||
-    !row?.data;
+    !row?.data ||
+    // A partially finalized sync (quota window: inProgress false, pending ids
+    // kept) must RESUME from the pending lists, not restart from the summary.
+    (existingState.inProgress !== true && !hasPendingWork(existingState));
 
   if (shouldStartFresh) {
+    // Carry an active quota window into the fresh state so a new sync does
+    // not poke the quota-limited catalog endpoints again.
+    const carriedUntil =
+      existingState?.rateLimitedUntil &&
+      Date.parse(existingState.rateLimitedUntil) > now()
+        ? existingState.rateLimitedUntil
+        : undefined;
     return runSummaryPhase({
       userId,
       session,
@@ -697,6 +753,7 @@ export async function runSnapshotSyncChunk(
       fresh: true,
       data: null,
       state: null,
+      rateLimitedUntil: carriedUntil,
     });
   }
 
@@ -746,14 +803,49 @@ export async function runSnapshotSyncChunk(
     });
   };
 
+  // ── Quota window ───────────────────────────────────────────────────────────
+  // While `rateLimitedUntil` is in the future Spotify's catalog quota is spent:
+  // skip the album phase completely (no pointless 429s) and go straight to
+  // playlists/finalize. `retryAlbumTracks` overrides the window.
+  const storedUntilMs = nextState.rateLimitedUntil
+    ? Date.parse(nextState.rateLimitedUntil)
+    : NaN;
+  const quotaWindowActive =
+    args.retryAlbumTracks !== true &&
+    Number.isFinite(storedUntilMs) &&
+    storedUntilMs > now();
+  let albumBlockedByQuota = quotaWindowActive;
+  let albumQuotaHit = false;
+
+  const quotaWaitSec = (err: SpotifyApiError) =>
+    err.retryAfterSec !== undefined && Number.isFinite(err.retryAfterSec)
+      ? err.retryAfterSec
+      : SNAPSHOT_QUOTA_FALLBACK_WAIT_SEC;
+
+  const recordQuota = (err: SpotifyApiError): string => {
+    const waitSec = quotaWaitSec(err);
+    const until = new Date(now() + waitSec * 1000).toISOString();
+    nextState.rateLimitedUntil = until;
+    return until;
+  };
+
   // ── Album chunk ────────────────────────────────────────────────────────────
-  const albumSlice = nextState.pendingAlbums.slice(0, albumBatch);
+  const albumSlice = quotaWindowActive
+    ? []
+    : nextState.pendingAlbums.slice(0, albumBatch);
   await log("chunk:phase", {
     phase: albumSlice.length > 0 ? "albums" : "playlists",
     albumSlice: albumSlice.length,
     pendingAlbums: nextState.pendingAlbums.length,
     albumTracksKeys: Object.keys(albumTracks).length,
+    quotaWindowActive,
   });
+  if (quotaWindowActive) {
+    await log("album:quota-skip", {
+      until: nextState.rateLimitedUntil,
+      pendingAlbums: nextState.pendingAlbums.length,
+    });
+  }
   if (albumSlice.length > 0) {
     const albumsById = new Map(data.albums.map((a) => [a.id, a]));
     const attempted = new Set<string>();
@@ -761,7 +853,7 @@ export async function runSnapshotSyncChunk(
       albumSlice,
       concurrency,
       async (albumId) => {
-        if (fatal) return;
+        if (fatal || albumQuotaHit) return;
         const itemStart = now();
         try {
           await log("album:start", { albumId });
@@ -781,15 +873,34 @@ export async function runSnapshotSyncChunk(
             fatal = err;
             return;
           }
+          if (isSpotifyQuotaError(err)) {
+            // Quota exhausted: stop the pool, leave this id (and the rest) in
+            // pendingAlbums so the next sync after the reset fills them in.
+            if (!albumQuotaHit) {
+              albumQuotaHit = true;
+              albumBlockedByQuota = true;
+              const until = recordQuota(err);
+              await log("album:quota", {
+                albumId,
+                waitSec: quotaWaitSec(err),
+                until,
+              });
+            }
+            return;
+          }
           attempted.add(albumId);
           failedAlbums.push(albumId);
         }
       },
-      { shouldStop: () => fatal !== null || deadlineReached() }
+      {
+        shouldStop: () =>
+          fatal !== null || albumQuotaHit || deadlineReached(),
+      }
     );
     await log("chunk:albumpool:end", {
       attempted: attempted.size,
       failed: failedAlbums.length,
+      quotaHit: albumQuotaHit,
       overBudget: deadlineReached(),
       msLeft: deadline - now(),
     });
@@ -800,6 +911,9 @@ export async function runSnapshotSyncChunk(
   }
 
   // ── Playlist chunk ─────────────────────────────────────────────────────────
+  // Playlists are not quota-limited, so they still hydrate when the album
+  // phase stopped on a quota 429.
+  let playlistQuotaHit = false;
   if (!fatal && !deadlineReached()) {
     const playlistSlice = nextState.pendingPlaylists.slice(0, playlistBatch);
     if (playlistSlice.length > 0) {
@@ -808,7 +922,7 @@ export async function runSnapshotSyncChunk(
         playlistSlice,
         concurrency,
         async (plId) => {
-          if (fatal) return;
+          if (fatal || playlistQuotaHit) return;
           try {
             const res = await fetchPlaylistTracks(session, plId, loggedFetchOpts);
             if (res.forbidden) {
@@ -823,17 +937,38 @@ export async function runSnapshotSyncChunk(
               fatal = err;
               return;
             }
+            if (isSpotifyQuotaError(err)) {
+              if (!playlistQuotaHit) {
+                playlistQuotaHit = true;
+                const until = recordQuota(err);
+                await log("playlist:quota", {
+                  playlistId: plId,
+                  waitSec: quotaWaitSec(err),
+                  until,
+                });
+              }
+              return;
+            }
             attempted.add(plId);
             failedPlaylists.push(plId);
           }
         },
-        { shouldStop: () => fatal !== null || deadlineReached() }
+        {
+          shouldStop: () =>
+            fatal !== null || playlistQuotaHit || deadlineReached(),
+        }
       );
       nextState.pendingPlaylists = nextState.pendingPlaylists.filter(
         (id) => !attempted.has(id)
       );
       nextState.playlistDone += attempted.size;
     }
+  }
+
+  // An expired quota window that this chunk actually cleared is dropped; an
+  // active one (or a fresh quota hit) stays persisted for the next sync.
+  if (!albumBlockedByQuota && !playlistQuotaHit && !fatal) {
+    delete nextState.rateLimitedUntil;
   }
 
   if (failedAlbums.length > 0) nextState.failedAlbums = failedAlbums;
@@ -854,12 +989,18 @@ export async function runSnapshotSyncChunk(
     throw fatal;
   }
 
-  const allDone =
-    nextState.pendingAlbums.length === 0 &&
-    nextState.pendingPlaylists.length === 0;
+  const albumPending = nextState.pendingAlbums.length > 0;
+  const playlistPending = nextState.pendingPlaylists.length > 0;
+  const allDone = !albumPending && !playlistPending;
+  // Everything still pending is blocked by the quota window → nothing more can
+  // be done right now: finalize the partial snapshot (usable lists + playlists).
+  const nothingElseToDo =
+    (albumPending ? albumBlockedByQuota : true) &&
+    (playlistPending ? playlistQuotaHit : true);
 
-  if (allDone) {
+  if (allDone || nothingElseToDo) {
     const iso = new Date(now()).toISOString();
+    const incomplete = albumPending || playlistPending;
     const finalData: ReaderSnapshotData = { ...mergedData, syncedAt: iso };
     const finalState: SnapshotSyncState = { ...nextState, inProgress: false };
     await persist(finalData, finalState);
@@ -872,15 +1013,21 @@ export async function runSnapshotSyncChunk(
       playlistTotal: finalState.playlistTotal,
       counts: finalData.counts,
       syncedAt: iso,
-      label: "Finishing sync…",
+      ...(incomplete ? { incomplete: true } : {}),
+      pendingAlbums: finalState.pendingAlbums.length,
+      pendingPlaylists: finalState.pendingPlaylists.length,
+      ...(finalState.rateLimitedUntil
+        ? { rateLimitedUntil: finalState.rateLimitedUntil }
+        : {}),
+      label: incomplete ? "Finishing partial sync…" : "Finishing sync…",
     };
   }
 
   await log("chunk:save:start", { albumTracksKeys: Object.keys(albumTracks).length });
   await store.save(userId, { data: mergedData, syncState: nextState });
   await log("chunk:save:end");
-  const phase: SnapshotSyncPhase =
-    nextState.pendingAlbums.length > 0 ? "albums" : "playlists";
+  const albumsToContinue = albumPending && !albumBlockedByQuota;
+  const phase: SnapshotSyncPhase = albumsToContinue ? "albums" : "playlists";
   return {
     done: false,
     phase,
@@ -889,6 +1036,11 @@ export async function runSnapshotSyncChunk(
     playlistDone: nextState.playlistDone,
     playlistTotal: nextState.playlistTotal,
     counts: mergedData.counts,
+    pendingAlbums: nextState.pendingAlbums.length,
+    pendingPlaylists: nextState.pendingPlaylists.length,
+    ...(nextState.rateLimitedUntil
+      ? { rateLimitedUntil: nextState.rateLimitedUntil }
+      : {}),
     label:
       phase === "albums"
         ? `Fetching album tracks ${nextState.albumDone}/${nextState.albumTotal}…`
@@ -917,6 +1069,8 @@ async function runSummaryPhase(args: {
   fresh: boolean;
   data: ReaderSnapshotData | null;
   state: SnapshotSyncState | null;
+  /** Active quota window carried into a fresh state (ISO). */
+  rateLimitedUntil?: string;
 }): Promise<SyncProgress> {
   const {
     userId,
@@ -945,6 +1099,9 @@ async function runSummaryPhase(args: {
       startedAt: new Date(now()).toISOString(),
       summary: emptySummaryProgress(),
     };
+    if (args.rateLimitedUntil) {
+      state.rateLimitedUntil = args.rateLimitedUntil;
+    }
   } else {
     state = { ...args.state };
   }
@@ -966,6 +1123,11 @@ async function runSummaryPhase(args: {
     playlistTotal: state.playlistTotal,
     counts: data.counts,
     label: summaryProgressLabel(progress),
+    pendingAlbums: state.pendingAlbums.length,
+    pendingPlaylists: state.pendingPlaylists.length,
+    ...(state.rateLimitedUntil
+      ? { rateLimitedUntil: state.rateLimitedUntil }
+      : {}),
   });
 
   /** Out of time: persist everything read so far and ask for another chunk. */
@@ -1103,6 +1265,11 @@ async function runSummaryPhase(args: {
       playlistTotal: 0,
       counts: finalData.counts,
       syncedAt: iso,
+      pendingAlbums: 0,
+      pendingPlaylists: 0,
+      ...(finalState.rateLimitedUntil
+        ? { rateLimitedUntil: finalState.rateLimitedUntil }
+        : {}),
       label: "Finishing sync…",
     };
   }
@@ -1116,6 +1283,11 @@ async function runSummaryPhase(args: {
     playlistDone: 0,
     playlistTotal: state.playlistTotal,
     counts: data.counts,
+    pendingAlbums: state.pendingAlbums.length,
+    pendingPlaylists: state.pendingPlaylists.length,
+    ...(state.rateLimitedUntil
+      ? { rateLimitedUntil: state.rateLimitedUntil }
+      : {}),
     label: "Reading your library…",
   };
 }

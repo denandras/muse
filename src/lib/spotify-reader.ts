@@ -424,11 +424,22 @@ export function clearReaderCache(userId?: string): void {
 export class SpotifyApiError extends Error {
   status: number;
   detail?: string;
-  constructor(status: number, message: string, detail?: string) {
+  /** Seconds until Spotify says the limit resets (from Retry-After), when known. */
+  retryAfterSec?: number;
+  /** Spotify's `error.reason` (e.g. QUOTA_EXCEEDED), when present. */
+  reason?: string;
+  constructor(
+    status: number,
+    message: string,
+    detail?: string,
+    extra?: { retryAfterSec?: number; reason?: string }
+  ) {
     super(message);
     this.name = "SpotifyApiError";
     this.status = status;
     this.detail = detail;
+    if (extra?.retryAfterSec !== undefined) this.retryAfterSec = extra.retryAfterSec;
+    if (extra?.reason !== undefined) this.reason = extra.reason;
   }
 }
 
@@ -441,9 +452,58 @@ export interface SpotifySession {
   }>;
 }
 
+/**
+ * Default ceiling for the total Retry-After wait a single request may sleep
+ * through. A daily-quota 429 answers with Retry-After ≈ 20 h; sleeping that
+ * would hang the request past Cloudflare's 100 s 524 — instead we throw
+ * immediately with `retryAfterSec` set and let the caller finalize partially.
+ */
+export const SPOTIFY_DEFAULT_MAX_RETRY_WAIT_MS = 30_000;
+
+/**
+ * Parses a Retry-After header (delta-seconds or HTTP date) into seconds.
+ * Returns null when the header is missing or unparseable.
+ */
+export function parseRetryAfterSec(
+  value: string | null | undefined,
+  now: number = Date.now()
+): number | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const asNum = Number(trimmed);
+  if (Number.isFinite(asNum)) return Math.max(0, asNum);
+  const at = Date.parse(trimmed);
+  if (Number.isFinite(at)) return Math.max(0, (at - now) / 1000);
+  return null;
+}
+
+/** Extracts Spotify's `reason` (e.g. QUOTA_EXCEEDED) out of a 429 body. */
+function parseSpotifyReason(bodyText: string): string | undefined {
+  if (!bodyText) return undefined;
+  try {
+    const body = JSON.parse(bodyText) as Record<string, unknown>;
+    const err = body.error;
+    if (err && typeof err === "object") {
+      const reason = (err as Record<string, unknown>).reason;
+      if (typeof reason === "string" && reason.length > 0) return reason;
+    }
+    if (typeof body.reason === "string" && body.reason.length > 0) return body.reason;
+  } catch {
+    // non-JSON body — no reason available
+  }
+  return undefined;
+}
+
 export interface SpotifyFetchOptions {
   maxRetries?: number;
   maxPages?: number;
+  /**
+   * Cap on the total Retry-After sleep a single request may wait through
+   * (default SPOTIFY_DEFAULT_MAX_RETRY_WAIT_MS = 30 s). A longer wait throws
+   * SpotifyApiError(429) immediately instead of sleeping.
+   */
+  maxRetryWaitMs?: number;
   fetchImpl?: typeof fetch;
   /** Debug hook: called after every HTTP attempt (status or transport error). */
   onResponse?: (info: {
@@ -462,7 +522,11 @@ export function sleep(ms: number): Promise<void> {
 
 /**
  * GET a Spotify Web API URL as JSON.
- *  - 429: waits Retry-After seconds and retries (bounded by maxRetries, default 5).
+ *  - 429: waits Retry-After seconds and retries (bounded by maxRetries,
+ *    default 5), but never sleeps longer than `maxRetryWaitMs` in total
+ *    (default 30 s). A larger Retry-After (e.g. a daily-quota 20 h window)
+ *    throws SpotifyApiError(429) immediately with `retryAfterSec`/`reason`
+ *    set — callers decide how to degrade.
  *  - 401: refreshes the token once via session.refresh() and retries; if the
  *    refresh fails (or the retry 401s again) throws SpotifyApiError(401).
  *  - other non-OK: throws SpotifyApiError(status).
@@ -473,9 +537,14 @@ export async function spotifyGetJson<T>(
   opts: SpotifyFetchOptions = {}
 ): Promise<T> {
   const maxRetries = opts.maxRetries ?? 5;
+  const maxRetryWaitMs = Math.max(
+    0,
+    opts.maxRetryWaitMs ?? SPOTIFY_DEFAULT_MAX_RETRY_WAIT_MS
+  );
   const fetchImpl = opts.fetchImpl ?? fetch;
   let attempts = 0;
   let refreshed = false;
+  let sleptMs = 0;
 
   for (;;) {
     const t0 = Date.now();
@@ -506,19 +575,38 @@ export async function spotifyGetJson<T>(
 
     if (res.status === 429) {
       const retryAfterHeader = res.headers.get("retry-after");
-      const retryAfter = retryAfterHeader
-        ? parseFloat(retryAfterHeader)
-        : 1;
-      const waitMs = Number.isFinite(retryAfter)
-        ? Math.max(100, Math.ceil(retryAfter * 1000))
-        : 1000;
+      const bodyText = await res.text().catch(() => "");
+      const reason = parseSpotifyReason(bodyText);
+      const retryAfterSec = parseRetryAfterSec(retryAfterHeader);
+      const waitMs =
+        retryAfterSec !== null
+          ? Math.max(100, Math.ceil(retryAfterSec * 1000))
+          : 1000;
+      const detail = bodyText.slice(0, 200) || undefined;
+      const extra = {
+        retryAfterSec: retryAfterSec ?? undefined,
+        reason,
+      };
+      // Never sleep a huge Retry-After (e.g. daily-quota ≈ 20 h): that would
+      // hang past Cloudflare's 524. Throw now so the caller can degrade.
+      if (waitMs > maxRetryWaitMs || sleptMs + waitMs > maxRetryWaitMs) {
+        throw new SpotifyApiError(
+          429,
+          "Spotify rate limit (quota exceeded)",
+          detail,
+          extra
+        );
+      }
       if (attempts >= maxRetries) {
         throw new SpotifyApiError(
           429,
-          `Spotify rate limit exceeded after ${attempts + 1} attempts`
+          `Spotify rate limit exceeded after ${attempts + 1} attempts`,
+          detail,
+          extra
         );
       }
       attempts++;
+      sleptMs += waitMs;
       await sleep(waitMs);
       continue;
     }

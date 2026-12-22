@@ -6,7 +6,6 @@ import {
   mergeRefreshedCookies,
 } from "@/lib/auth";
 import { snapshotStore } from "@/lib/snapshot-store";
-import { supabaseServer } from "@/lib/supabase-server";
 import { SpotifyApiError, type SpotifySession } from "@/lib/spotify-reader";
 import {
   runSnapshotSyncChunk,
@@ -18,34 +17,28 @@ import {
  *
  * Performs ONE bounded chunk of a snapshot sync and returns progress:
  *   { done, phase, albumDone, albumTotal, playlistDone, playlistTotal,
- *     counts?, syncedAt? }
+ *     counts?, syncedAt?, incomplete?, pendingAlbums, pendingPlaylists,
+ *     rateLimitedUntil? }
  *
- * Body (optional): { cursor?: string | null, restart?: boolean }
+ * Body (optional): { cursor?: string | null, restart?: boolean,
+ *                    retryAlbumTracks?: boolean }
  *   - no cursor / null / "continue": starts a fresh sync when nothing is in
  *     progress, or resumes the in-progress sync from `sync_state`.
  *   - restart: true: always starts from the summary phase.
+ *   - retryAlbumTracks: true: ignore an active quota window and try albums.
  *
  * Each chunk persists to public.reader_snapshots, so a dropped call resumes
  * on the next POST. The client calls this in a loop until `done`.
+ *
+ * A Spotify 429 with a long Retry-After (daily quota) never sleeps here: the
+ * chunk finalizes with whatever it could read (`done: true, incomplete: true`,
+ * `rateLimitedUntil` set) and keeps the remaining album/playlist ids pending.
  */
 export const maxDuration = 300;
 export const dynamic = "force-dynamic";
 
-async function dbg(step: string, detail?: unknown) {
-  try {
-    await supabaseServer
-      .from("sync_debug")
-      .insert({ step, detail: detail ?? null });
-  } catch {
-    // debugging aid only
-  }
-}
-
 export async function POST(request: NextRequest) {
-  const t0 = Date.now();
-  await dbg("start");
   const auth = await getCurrentUser(request);
-  await dbg("auth", { ms: Date.now() - t0, hasAuth: !!auth });
   if (!auth) {
     return NextResponse.json(
       { error: "Spotify session expired — please reconnect", sessionExpired: true },
@@ -62,17 +55,26 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  let body: { cursor?: unknown; restart?: unknown } = {};
+  let body: {
+    cursor?: unknown;
+    restart?: unknown;
+    retryAlbumTracks?: unknown;
+  } = {};
   try {
     const parsed = await request.json();
     if (parsed && typeof parsed === "object") {
-      body = parsed as { cursor?: unknown; restart?: unknown };
+      body = parsed as {
+        cursor?: unknown;
+        restart?: unknown;
+        retryAlbumTracks?: unknown;
+      };
     }
   } catch {
     // No body (or invalid JSON) → treat as a continue/start request.
   }
   const cursor = typeof body.cursor === "string" ? body.cursor : null;
   const restart = body.restart === true;
+  const retryAlbumTracks = body.retryAlbumTracks === true;
 
   const session: SpotifySession = {
     token: accessToken,
@@ -81,28 +83,26 @@ export async function POST(request: NextRequest) {
   };
 
   try {
-    await dbg("chunk:begin", { ms: Date.now() - t0, cursor });
     const progress: SyncProgress = await runSnapshotSyncChunk({
       userId: auth.user.id,
       session,
       store: snapshotStore,
       cursor,
       restart,
-      log: dbg,
+      retryAlbumTracks,
     });
-    await dbg("chunk:end", { ms: Date.now() - t0, progress });
     const response = NextResponse.json(progress);
     mergeRefreshedCookies(response, auth.refreshedResponse);
     mergeRefreshedCookies(response, session.refreshedResponse);
     return response;
   } catch (err) {
-    await dbg("chunk:error", {
-      ms: Date.now() - t0,
-      message: err instanceof Error ? err.message : String(err),
-    });
     if (err instanceof SpotifyApiError) {
       const is401 = err.status === 401;
       const status = is401 ? 401 : err.status === 429 ? 429 : 502;
+      const headers: Record<string, string> = {};
+      if (err.status === 429 && err.retryAfterSec !== undefined) {
+        headers["Retry-After"] = String(Math.ceil(err.retryAfterSec));
+      }
       const response = NextResponse.json(
         {
           error: is401
@@ -110,8 +110,11 @@ export async function POST(request: NextRequest) {
             : err.message,
           sessionExpired: is401,
           detail: err.detail,
+          ...(err.retryAfterSec !== undefined
+            ? { retryAfterSec: err.retryAfterSec }
+            : {}),
         },
-        { status }
+        { status, headers }
       );
       mergeRefreshedCookies(response, auth.refreshedResponse);
       mergeRefreshedCookies(response, session.refreshedResponse);
