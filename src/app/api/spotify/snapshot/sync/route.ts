@@ -6,6 +6,7 @@ import {
   mergeRefreshedCookies,
 } from "@/lib/auth";
 import { snapshotStore } from "@/lib/snapshot-store";
+import { supabaseServer } from "@/lib/supabase-server";
 import { SpotifyApiError, type SpotifySession } from "@/lib/spotify-reader";
 import {
   runSnapshotSyncChunk,
@@ -30,8 +31,21 @@ import {
 export const maxDuration = 300;
 export const dynamic = "force-dynamic";
 
+async function dbg(step: string, detail?: unknown) {
+  try {
+    await supabaseServer
+      .from("sync_debug")
+      .insert({ step, detail: detail ?? null });
+  } catch {
+    // debugging aid only
+  }
+}
+
 export async function POST(request: NextRequest) {
+  const t0 = Date.now();
+  await dbg("start");
   const auth = await getCurrentUser(request);
+  await dbg("auth", { ms: Date.now() - t0, hasAuth: !!auth });
   if (!auth) {
     return NextResponse.json(
       { error: "Spotify session expired — please reconnect", sessionExpired: true },
@@ -67,6 +81,7 @@ export async function POST(request: NextRequest) {
   };
 
   try {
+    await dbg("chunk:begin", { ms: Date.now() - t0, cursor });
     const progress: SyncProgress = await runSnapshotSyncChunk({
       userId: auth.user.id,
       session,
@@ -74,11 +89,16 @@ export async function POST(request: NextRequest) {
       cursor,
       restart,
     });
+    await dbg("chunk:end", { ms: Date.now() - t0, progress });
     const response = NextResponse.json(progress);
     mergeRefreshedCookies(response, auth.refreshedResponse);
     mergeRefreshedCookies(response, session.refreshedResponse);
     return response;
   } catch (err) {
+    await dbg("chunk:error", {
+      ms: Date.now() - t0,
+      message: err instanceof Error ? err.message : String(err),
+    });
     if (err instanceof SpotifyApiError) {
       const is401 = err.status === 401;
       const status = is401 ? 401 : err.status === 429 ? 429 : 502;
