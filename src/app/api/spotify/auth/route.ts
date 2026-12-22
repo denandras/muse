@@ -1,16 +1,15 @@
 import { NextResponse } from "next/server";
 
+// Reader-only scopes: Muse lists your Spotify library and opens every item
+// in Spotify. No streaming / playback / library-modify scopes.
 const SCOPES = [
-  "streaming",
-  "user-modify-playback-state",
-  "user-read-playback-state",
-  "user-read-currently-playing",
   "user-library-read",
-  "user-library-modify",
   "user-read-private",
   "user-read-email",
   "playlist-read-private",
   "playlist-read-collaborative",
+  "user-follow-read",
+  "user-read-recently-played",
 ].join(" ");
 
 export async function GET() {

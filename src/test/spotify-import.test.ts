@@ -393,7 +393,10 @@ describe("spotify-import", () => {
       pageSize: 50,
     });
 
-    expect(res.albumsImported).toBe(2);
+    // a1 has 3 tracks → stored as an album. a2 has a single track → stored
+    // as a track (single-track saved "albums" bypass the albums table), so
+    // only 1 album row is inserted while all 4 tracks are extracted.
+    expect(res.albumsImported).toBe(1);
     expect(res.albumTracksImported).toBe(4); // 3 + 1
     // Album tracks have is_liked=false, album metadata attached
     const t = tables.tracks.get("user-1:a1t1");
@@ -420,7 +423,9 @@ describe("spotify-import", () => {
     const res = await runFullImport(supabase, "token", USER, (e) => events.push(e), {});
 
     expect(res.likedTracksImported).toBe(1);
-    expect(res.albumsImported).toBe(1);
+    // a1 is a single-track saved album, so it is stored as a track (not in
+    // the albums table) — 0 album rows, but its track is still imported.
+    expect(res.albumsImported).toBe(0);
     expect(res.albumTracksImported).toBe(1);
     expect(tables.tracks.size).toBe(2); // l1 + a1t1
     // sync_state updated
@@ -428,7 +433,7 @@ describe("spotify-import", () => {
     expect(state?.liked_tracks_synced_at).toBeTypeOf("string");
     expect(state?.saved_albums_synced_at).toBeTypeOf("string");
     expect(state?.total_tracks_imported).toBe(2);
-    expect(state?.total_albums_imported).toBe(1);
+    expect(state?.total_albums_imported).toBe(0);
     // Final event is "done"
     const doneEvent = events.find((e) => e.phase === "done");
     expect(doneEvent).toBeDefined();

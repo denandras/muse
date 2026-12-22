@@ -13,12 +13,10 @@ import {
   X,
   Tag,
   Palette,
-  Play,
-  Pause,
+  ExternalLink,
   Minus,
 } from "lucide-react";
 import type { Genre, Mood } from "@/lib/types";
-import { usePlayback } from "@/lib/playback";
 import { useAuth } from "@/lib/useAuth";
 
 type OwnershipFilter = "mine" | "collaborative" | "all";
@@ -71,8 +69,6 @@ export default function PlaylistsPage() {
     useState<OwnershipFilter>("mine");
 
   const { user } = useAuth();
-
-  const { playFromList, isPlaying, currentTrackId } = usePlayback();
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -368,24 +364,6 @@ export default function PlaylistsPage() {
     [expandedId, fetchPlaylistTracks]
   );
 
-  const playPlaylist = useCallback(
-    (tracks: PlaylistTrack[], startIndex = 0) => {
-      const list = tracks
-        .filter((t) => t.uri)
-        .map((t) => ({
-          id: t.id,
-          title: t.name,
-          spotifyUri: t.uri,
-          artist: t.artist,
-          albumArt: t.cover_url,
-        }));
-      if (list.length > 0) {
-        playFromList(list, startIndex);
-      }
-    },
-    [playFromList]
-  );
-
   const formatDuration = (ms: number): string => {
     const sec = Math.round(ms / 1000);
     const m = Math.floor(sec / 60);
@@ -544,41 +522,17 @@ export default function PlaylistsPage() {
                     </div>
                   </div>
 
-                  {/* Play button — plays entire playlist */}
-                  <button
-                    onClick={async () => {
-                      if (isExpanded && playlistTracks.length > 0) {
-                        playPlaylist(playlistTracks, 0);
-                      } else {
-                        // Expand and fetch, then play
-                        setExpandedId(pl.id);
-                        setTracksLoading(true);
-                        try {
-                          const res = await fetch(
-                            `/api/spotify/playlist-tracks?playlist_id=${encodeURIComponent(pl.id)}`
-                          );
-                          const data = await res.json();
-                          if (res.ok && data.tracks) {
-                            setPlaylistTracks(data.tracks);
-                            playPlaylist(data.tracks, 0);
-                          }
-                        } catch {
-                          /* ignore */
-                        } finally {
-                          setTracksLoading(false);
-                        }
-                      }
-                    }}
-                    disabled={tracksLoading && isExpanded}
-                    className="w-9 h-9 flex items-center justify-center rounded-xl bg-cream/[0.06] hover:bg-cream/[0.12] text-cream/70 hover:text-cream transition-colors flex-shrink-0 disabled:opacity-30"
-                    title="Play playlist"
+                  {/* Open in Spotify (external link only — no in-app playback) */}
+                  <a
+                    href={`https://open.spotify.com/playlist/${pl.id}`}
+                    target="_blank"
+                    rel="noopener"
+                    className="w-9 h-9 flex items-center justify-center rounded-xl bg-cream/[0.06] hover:bg-cream/[0.12] text-cream/70 hover:text-cream transition-colors flex-shrink-0"
+                    title="Open in Spotify"
+                    aria-label="Open in Spotify"
                   >
-                    {tracksLoading && isExpanded ? (
-                      <Loader2 size={16} className="animate-spin" />
-                    ) : (
-                      <Play size={16} className="ml-0.5" fill="currentColor" />
-                    )}
-                  </button>
+                    <ExternalLink size={16} />
+                  </a>
 
                   {/* Import status / button */}
                   <button
@@ -641,17 +595,6 @@ export default function PlaylistsPage() {
                       className="overflow-hidden border-t border-cream/[0.04]"
                     >
                       <div className="px-3 py-2 flex flex-col gap-0.5 max-h-[400px] overflow-y-auto">
-                        {/* Play all button */}
-                        {playlistTracks.length > 0 && (
-                          <button
-                            onClick={() => playPlaylist(playlistTracks, 0)}
-                            className="self-start inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-success/15 text-success-light border border-success/25 text-xs hover:bg-success/25 transition-colors mb-1"
-                          >
-                            <Play size={12} fill="currentColor" />
-                            Play all
-                          </button>
-                        )}
-
                         {tracksLoading ? (
                           <div className="flex items-center gap-2 py-4 text-sm text-cream/40">
                             <Loader2 size={14} className="animate-spin" />
@@ -663,83 +606,57 @@ export default function PlaylistsPage() {
                           </div>
                         ) : playlistTracks.length === 0 ? (
                           <div className="py-4 text-sm text-cream/30">
-                            No playable tracks found.
+                            No tracks found.
                           </div>
                         ) : (
-                          playlistTracks.map((track, index) => {
-                            const isCurrent =
-                              currentTrackId === track.id ||
-                              currentTrackId === track.uri;
-                            return (
-                              <div
-                                key={track.id}
-                                className={`flex items-center gap-2.5 px-2 py-1.5 rounded-lg hover:bg-cream/[0.04] cursor-pointer group transition-colors ${
-                                  isCurrent ? "bg-success/[0.06]" : ""
-                                }`}
-                                onClick={() =>
-                                  playPlaylist(playlistTracks, index)
-                                }
-                              >
-                                {/* Play / pause indicator */}
-                                <div className="w-5 h-5 flex items-center justify-center flex-shrink-0">
-                                  {isCurrent && isPlaying ? (
-                                    <Pause
+                          playlistTracks.map((track, index) => (
+                            <a
+                              key={`${track.id}-${index}`}
+                              href={`https://open.spotify.com/track/${track.id}`}
+                              target="_blank"
+                              rel="noopener"
+                              className="flex items-center gap-2.5 px-2 py-1.5 rounded-lg hover:bg-cream/[0.04] group transition-colors"
+                            >
+                              {/* Cover */}
+                              <div className="w-8 h-8 rounded flex-shrink-0 overflow-hidden bg-cream/[0.06]">
+                                {track.cover_url ? (
+                                  // eslint-disable-next-line @next/next/no-img-element
+                                  <img
+                                    src={track.cover_url}
+                                    alt=""
+                                    className="w-full h-full object-cover"
+                                    loading="lazy"
+                                  />
+                                ) : (
+                                  <div className="w-full h-full flex items-center justify-center">
+                                    <Music
                                       size={12}
-                                      className="text-success"
-                                      fill="currentColor"
+                                      className="text-cream/20"
                                     />
-                                  ) : (
-                                    <Play
-                                      size={12}
-                                      className="text-cream/30 group-hover:text-cream/70 transition-colors ml-0.5"
-                                      fill="currentColor"
-                                    />
-                                  )}
-                                </div>
-
-                                {/* Cover */}
-                                <div className="w-8 h-8 rounded flex-shrink-0 overflow-hidden bg-cream/[0.06]">
-                                  {track.cover_url ? (
-                                    // eslint-disable-next-line @next/next/no-img-element
-                                    <img
-                                      src={track.cover_url}
-                                      alt=""
-                                      className="w-full h-full object-cover"
-                                      loading="lazy"
-                                    />
-                                  ) : (
-                                    <div className="w-full h-full flex items-center justify-center">
-                                      <Music
-                                        size={12}
-                                        className="text-cream/20"
-                                      />
-                                    </div>
-                                  )}
-                                </div>
-
-                                {/* Title + artist */}
-                                <div className="flex-1 min-w-0">
-                                  <div
-                                    className={`text-xs truncate ${
-                                      isCurrent
-                                        ? "text-success-light"
-                                        : "text-cream/80"
-                                    }`}
-                                  >
-                                    {track.name}
                                   </div>
-                                  <div className="text-[11px] text-cream/40 truncate">
-                                    {track.artist}
-                                  </div>
-                                </div>
-
-                                {/* Duration */}
-                                <span className="text-[11px] text-cream/30 tabular-nums flex-shrink-0">
-                                  {formatDuration(track.duration_ms)}
-                                </span>
+                                )}
                               </div>
-                            );
-                          })
+
+                              {/* Title + artist */}
+                              <div className="flex-1 min-w-0">
+                                <div className="text-xs truncate text-cream/80">
+                                  {track.name}
+                                </div>
+                                <div className="text-[11px] text-cream/40 truncate">
+                                  {track.artist}
+                                </div>
+                              </div>
+
+                              {/* Duration */}
+                              <span className="text-[11px] text-cream/30 tabular-nums flex-shrink-0">
+                                {formatDuration(track.duration_ms)}
+                              </span>
+                              <ExternalLink
+                                size={12}
+                                className="text-cream/30 group-hover:text-cream/70 flex-shrink-0"
+                              />
+                            </a>
+                          ))
                         )}
                       </div>
                     </motion.div>

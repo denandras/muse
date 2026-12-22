@@ -1,15 +1,13 @@
 "use client";
 
 import { useEffect, useMemo, useState, useCallback } from "react";
-import Link from "next/link";
 import { motion } from "framer-motion";
-import { Loader2, ChevronLeft, ChevronRight, Search, X, Play, LogIn } from "lucide-react";
+import { Loader2, ChevronLeft, ChevronRight, Search, X } from "lucide-react";
 import type { Album, Genre, Mood, Track, ViewMode, SortKey, SortDirection } from "@/lib/types";
 import FilterBar, { type FilterState } from "@/components/FilterBar";
 import ViewModeSwitch from "@/components/ViewModeSwitch";
 import TrackRow from "@/components/TrackRow";
 import AlbumRow from "@/components/AlbumRow";
-import { usePlayback } from "@/lib/playback";
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -210,41 +208,6 @@ export default function ProfileMusicExplorer({
   const isDesktop = useIsDesktop();
   const pageSize = isDesktop ? DESKTOP_PAGE_SIZE : MOBILE_PAGE_SIZE;
   const [unifiedPage, setUnifiedPage] = useState(0);
-
-  // Viewer session state — determines whether playback is available.
-  // A visitor who isn't signed in to Muse (with Spotify Premium) sees a
-  // "Sign in to play" prompt instead of play buttons.
-  const [viewerSession, setViewerSession] = useState<{
-    checked: boolean;
-    authenticated: boolean;
-    isPremium: boolean;
-  }>({ checked: false, authenticated: false, isPremium: false });
-
-  useEffect(() => {
-    let active = true;
-    fetch("/api/auth/session")
-      .then((r) => r.json())
-      .then((data) => {
-        if (!active) return;
-        setViewerSession({
-          checked: true,
-          authenticated: !!data.authenticated,
-          isPremium: data.user?.spotify_product === "premium",
-        });
-      })
-      .catch(() => {
-        if (!active) return;
-        setViewerSession({ checked: true, authenticated: false, isPremium: false });
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  const { playAlbum: playAlbumContext, currentTrackId } = usePlayback();
-
-  // Can the viewer play music? Only if they're signed in with Spotify Premium.
-  const canPlay = viewerSession.authenticated && viewerSession.isPremium;
 
   const updateFilters = useCallback(
     (next: Partial<FilterState>) =>
@@ -501,36 +464,6 @@ export default function ProfileMusicExplorer({
     [unifiedList, safeUnifiedPage, pageSize]
   );
 
-  // ── Play all visible ─────────────────────────────────────────────────────
-  const playAllVisible = useCallback(() => {
-    if (!canPlay) return;
-    const list: Array<{ id: string; title?: string; spotifyUri?: string | null; artist?: string | null; albumArt?: string | null }> = [];
-    for (const item of pagedItems) {
-      if (item.kind === "album") {
-        const album = item.album;
-        const albumTracks = album.spotify_id
-          ? tracksByAlbum.get(album.spotify_id) ?? []
-          : album.tracks ?? [];
-        if (albumTracks.length > 0) {
-          for (const t of albumTracks) {
-            if (t.spotify_uri) {
-              list.push({ id: t.id, title: t.title, spotifyUri: t.spotify_uri, artist: t.artist, albumArt: t.album_cover_url });
-            }
-          }
-        } else if (album.spotify_uri) {
-          list.push({ id: album.id, title: album.title, spotifyUri: album.spotify_uri, artist: album.artist, albumArt: album.cover_url });
-        }
-      } else {
-        const t = item.track;
-        if (t.spotify_uri) {
-          list.push({ id: t.id, title: t.title, spotifyUri: t.spotify_uri, artist: t.artist, albumArt: t.album_cover_url });
-        }
-      }
-    }
-    if (list.length === 0) return;
-    playAlbumContext(list);
-  }, [pagedItems, tracksByAlbum, playAlbumContext, canPlay]);
-
   // ── Empty state ──────────────────────────────────────────────────────────
   if (tracks.length === 0 && albums.length === 0) {
     return (
@@ -569,36 +502,7 @@ export default function ProfileMusicExplorer({
           )}
         </div>
         <ViewModeSwitch value={view} onChange={setView} />
-        {canPlay ? (
-          <button
-            type="button"
-            onClick={playAllVisible}
-            disabled={pagedItems.length === 0}
-            className="inline-flex items-center gap-1.5 h-9 px-3 rounded-xl bg-cream/[0.06] hover:bg-cream/[0.12] text-sm text-cream/80 transition-colors disabled:opacity-30 disabled:cursor-not-allowed flex-shrink-0"
-            aria-label="Play all visible"
-            title="Play all visible items in order"
-          >
-            <Play size={14} className="text-cream/70" fill="currentColor" />
-            <span className="hidden sm:inline">Play all</span>
-          </button>
-        ) : (
-          <Link
-            href="/api/spotify/auth"
-            className="inline-flex items-center gap-1.5 h-9 px-3 rounded-xl bg-primary/10 hover:bg-primary/15 border border-primary/20 text-sm text-primary-hover transition-colors flex-shrink-0"
-            title="Sign in to play music"
-          >
-            <LogIn size={14} />
-            <span className="hidden sm:inline">Sign in to play</span>
-          </Link>
-        )}
       </div>
-
-      {/* Non-premium banner for signed-in free-tier users */}
-      {viewerSession.checked && viewerSession.authenticated && !viewerSession.isPremium && (
-        <div className="rounded-xl bg-cream/[0.04] border border-cream/[0.06] px-4 py-2.5 text-xs text-cream/50">
-          Spotify Premium is required for playback. You can still browse and filter the library.
-        </div>
-      )}
 
       <FilterBar
         filters={filters}
@@ -648,16 +552,12 @@ export default function ProfileMusicExplorer({
                         : item.album.tracks ?? []
                     }
                     readOnly
-                    currentTrackId={currentTrackId}
                   />
                 ) : (
                   <TrackRow
                     track={item.track}
                     readOnly
                     showLikedBadge
-                    queueTracks={pagedItems
-                      .filter((p) => p.kind === "track")
-                      .map((p) => (p as { kind: "track"; track: Track }).track)}
                   />
                 )}
               </motion.div>

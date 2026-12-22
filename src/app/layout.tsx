@@ -1,12 +1,11 @@
 import type { Metadata, Viewport } from "next";
 import "./globals.css";
-import { PlaybackProvider } from "@/lib/playback";
-import MiniPlayer from "@/components/MiniPlayer";
 import AppShell from "@/components/AppShell";
 
 export const metadata: Metadata = {
-  title: "Muse — Music Organizer",
-  description: "Organize your Spotify music library with genres, moods, and ratings.",
+  title: "Muse — Spotify Reader",
+  description:
+    "Browse everything in your Spotify library — liked songs, albums, playlists, artists and recently played.",
 };
 
 export const viewport: Viewport = {
@@ -25,10 +24,7 @@ export default function RootLayout({
   return (
     <html lang="en" className="h-full antialiased">
       <body className="min-h-full bg-base text-cream">
-        <PlaybackProvider>
-          <AppShell>{children}</AppShell>
-          <MiniPlayer />
-        </PlaybackProvider>
+        <AppShell>{children}</AppShell>
       </body>
     </html>
   );

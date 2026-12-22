@@ -3,10 +3,6 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-// Page transitions removed: AnimatePresence mode="wait" caused the old
-// page to fully unmount before the new one mounted, disrupting the Spotify
-// SDK's WebSocket/audio pipeline during the ~0.4s DOM manipulation gap.
-// Music must continue uninterrupted across navigations.
 import {
   Library,
   FolderTree,
@@ -16,7 +12,6 @@ import {
   ListMusic,
 } from "lucide-react";
 import type { User } from "@/lib/types";
-import { usePlayback } from "@/lib/playback";
 import ReconnectBanner from "@/components/ReconnectBanner";
 
 const NAV_ITEMS = [
@@ -32,20 +27,6 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [sessionExpired, setSessionExpired] = useState(false);
   const isLanding = pathname === "/";
-  const { authError: sdkAuthError, currentTrackTitle } = usePlayback();
-
-  // Show reconnect banner if either the server says the session is dead
-  // (401 from /api/user) or the Spotify SDK fired authentication_error.
-  // Note: we do NOT auto-redirect to landing page. The reconnect banner
-  // lets the user re-authenticate without losing their current page context.
-  const showReconnect = sessionExpired || sdkAuthError;
-
-  // When a track is playing, the MiniPlayer (position: fixed, bottom-0 on
-  // desktop / bottom-16 on mobile) occupies ~80px of vertical space at the
-  // bottom of the viewport. Without extra bottom padding on <main>, the
-  // pagination controls (and any end-of-page content) are obscured by the
-  // play bar. Add padding only when the MiniPlayer is actually visible.
-  const hasMiniPlayer = currentTrackTitle !== null;
 
   useEffect(() => {
     if (isLanding) return;
@@ -69,7 +50,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="flex min-h-screen">
-      <ReconnectBanner show={showReconnect} />
+      <ReconnectBanner show={sessionExpired} />
 
       {/* Sidebar nav (desktop) */}
       <aside className="hidden md:flex flex-col w-56 flex-shrink-0 border-r border-cream/[0.06] bg-cream/[0.02] p-4 gap-1">
@@ -127,14 +108,8 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         })}
       </nav>
 
-      {/* Main content — no AnimatePresence page transitions.
-          Animated page transitions (AnimatePresence mode="wait") caused
-          the old page to fully unmount before the new one mounted, which
-          disrupted the Spotify SDK's WebSocket connection and stopped
-          audio during navigation. The key={pathname} motion.div forced a
-          ~0.4s gap where the DOM was being torn down and rebuilt — enough
-          for the SDK to lose its audio sink. Pages now swap instantly. */}
-      <main className={`flex-1 min-w-0 pb-16 md:pb-0 ${hasMiniPlayer ? "pb-44 md:pb-24" : ""}`}>
+      {/* Main content — reader pages render instantly (no playback). */}
+      <main className="flex-1 min-w-0 pb-16 md:pb-0">
         <div key={pathname} className="muse-page-enter min-h-full">
           {children}
         </div>

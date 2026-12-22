@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { COOKIE_NAMES, SECURE, COOKIE_MAX_AGE } from "@/lib/auth";
+import { clearReaderCache } from "@/lib/spotify-reader";
 
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
@@ -55,6 +56,10 @@ export async function GET(request: NextRequest) {
     console.error("[spotify/callback] Missing token in exchange response");
     return NextResponse.redirect(new URL("/?spotify_error=token_exchange", origin));
   }
+
+  // Fresh authorization — drop any cached reader responses (e.g. a section
+  // that failed before the user had the new scopes) so /library reloads live.
+  clearReaderCache();
 
   // ── Set cookies and redirect immediately ───────────────────────────────────
   // NO /v1/me call here — that was causing timeouts on Vercel Hobby (10s limit).

@@ -62,8 +62,8 @@ export default function Home() {
             Muse
           </h1>
           <p className="text-base sm:text-lg text-cream/50 max-w-md">
-            Organize your Spotify library with custom genres, moods, star
-            ratings, and powerful filtering.
+            Browse everything in your Spotify library — liked songs, albums,
+            playlists, artists and recently played.
           </p>
         </div>
 
@@ -88,7 +88,7 @@ export default function Home() {
         )}
 
         <p className="text-xs text-cream/30 mt-2">
-          Premium required for playback · Read-only sync from Spotify
+          Read-only Spotify reader · Music plays in Spotify
         </p>
       </motion.div>
     </div>

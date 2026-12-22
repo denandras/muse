@@ -1,28 +1,43 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getCurrentUser, getValidAccessToken, refreshOn401, mergeRefreshedCookies } from "@/lib/auth";
+import {
+  getCurrentUser,
+  getValidAccessToken,
+  refreshOn401,
+  mergeRefreshedCookies,
+} from "@/lib/auth";
+import {
+  fetchPlaylistTracks,
+  readerCacheGet,
+  readerCacheSet,
+  SpotifyApiError,
+  type PlaylistTracksResult,
+  type SpotifySession,
+} from "@/lib/spotify-reader";
 
 /**
  * GET /api/spotify/playlist-tracks?playlist_id=xxx
  *
- * Fetches all tracks from a Spotify playlist.
+ * Returns every track of one Spotify playlist, read-only:
  *
- * Spotify has two relevant endpoints:
- * - GET /playlists/{id}/items — the new endpoint, but ONLY works for playlists
- *   the user owns or collaborates on. Followed playlists return 403.
- * - GET /playlists/{id} — returns playlist metadata, sometimes with tracks inline.
+ *  1. GET /playlists/{id}/items (paged with limit=100&offset=… until `next`
+ *     is null). Works for playlists the user owns or collaborates on.
+ *  2. If that answers 403 (followed playlist), fall back to GET
+ *     /playlists/{id} whose deprecated `tracks.items` field still returns
+ *     tracks.
+ *  3. If BOTH answer 403, return `{ tracks: [], forbidden: true }` (HTTP
+ *     200) so the UI shows an "Open in Spotify" fallback row — never a 500.
  *
- * Strategy: try /items first (works for owned/collaborative). If 403, the playlist
- * is followed — return an empty tracks array with a flag so the UI can show
- * "followed playlists can't be previewed" instead of an error.
- *
- * Returns: { tracks: Array<{id,uri,name,artist,album,duration_ms,cover_url}> }
+ * Cached in-memory per user for 5 minutes.
  */
 export const maxDuration = 120;
 
 export async function GET(request: NextRequest) {
   const auth = await getCurrentUser(request);
   if (!auth) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return NextResponse.json(
+      { error: "Spotify session expired — please reconnect", sessionExpired: true },
+      { status: 401 }
+    );
   }
 
   const playlistId = request.nextUrl.searchParams.get("playlist_id");
@@ -33,138 +48,87 @@ export async function GET(request: NextRequest) {
     );
   }
 
-  let { token: accessToken, refreshedResponse: tokenRefreshResponse } =
+  const { token: accessToken, refreshedResponse: tokenRefreshResponse } =
     await getValidAccessToken(request);
   if (!accessToken) {
     return NextResponse.json(
-      { error: "Spotify token expired — please reconnect" },
+      { error: "Spotify session expired — please reconnect", sessionExpired: true },
       { status: 401 }
     );
   }
 
-  interface TrackItem {
-    item: {
-      id: string;
-      uri: string;
-      name: string;
-      type: string;
-      duration_ms: number;
-      artists: Array<{ name: string }>;
-      album: { id: string; name: string; images: Array<{ url: string }> } | null;
-    } | null;
-  }
-
-  interface ItemsPage {
-    items: TrackItem[];
-    total: number;
-    next: string | null;
-    offset: number;
-    limit: number;
-  }
-
-  const extractTracks = (items: TrackItem[]) => {
-    const tracks: Array<{
-      id: string;
-      uri: string;
-      name: string;
-      artist: string;
-      album: string;
-      duration_ms: number;
-      cover_url: string | null;
-    }> = [];
-    for (const item of items) {
-      if (!item.item) continue;
-      const t = item.item;
-      // Skip episodes — only want tracks
-      if (t.type && t.type !== "track") continue;
-      tracks.push({
-        id: t.id,
-        uri: t.uri,
-        name: t.name,
-        artist: t.artists?.map((a) => a.name).join(", ") ?? "",
-        album: t.album?.name ?? "",
-        duration_ms: t.duration_ms,
-        cover_url: t.album?.images?.[0]?.url ?? null,
-      });
-    }
-    return tracks;
-  };
-
-  // Use GET /playlists/{id}/items — the new (non-deprecated) endpoint.
-  // Only works for playlists the user owns or collaborates on.
-  // Followed playlists will 403 — we handle that gracefully.
-  const fetchPage = async (url: string, token: string) => {
-    return fetch(url, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-  };
-
-  const firstUrl = `https://api.spotify.com/v1/playlists/${playlistId}/items?limit=100&offset=0`;
-
-  let res = await fetchPage(firstUrl, accessToken);
-
-  if (res.status === 401) {
-    const refreshed = await refreshOn401(request);
-    if (refreshed.token) {
-      accessToken = refreshed.token;
-      tokenRefreshResponse = refreshed.refreshedResponse;
-      res = await fetchPage(firstUrl, accessToken);
-    }
-  }
-
-  if (res.status === 403) {
-    // Followed playlist — Spotify's /items endpoint only works for owned/
-    // collaborative playlists. Return empty tracks so the UI doesn't crash.
+  const cacheKey = `playlist-tracks:${playlistId}`;
+  const cached = readerCacheGet<PlaylistTracksResult>(auth.user.id, cacheKey);
+  if (cached) {
     const response = NextResponse.json({
-      tracks: [],
-      followed: true,
+      tracks: cached.tracks,
+      forbidden: cached.forbidden,
+      followed: cached.forbidden,
+      total: cached.total,
     });
+    mergeRefreshedCookies(response, auth.refreshedResponse);
     mergeRefreshedCookies(response, tokenRefreshResponse);
     return response;
   }
 
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    console.error("[playlist-tracks] Spotify API error:", res.status, "playlist:", playlistId, "body:", text.slice(0, 500));
+  const session: SpotifySession = {
+    token: accessToken,
+    refreshedResponse: tokenRefreshResponse,
+    refresh: () => refreshOn401(request),
+  };
+
+  try {
+    const result = await fetchPlaylistTracks(session, playlistId);
+    readerCacheSet(auth.user.id, cacheKey, result);
+    const response = NextResponse.json({
+      tracks: result.tracks,
+      forbidden: result.forbidden,
+      followed: result.forbidden,
+      total: result.total,
+    });
+    mergeRefreshedCookies(response, auth.refreshedResponse);
+    mergeRefreshedCookies(response, session.refreshedResponse);
+    return response;
+  } catch (err) {
+    if (err instanceof SpotifyApiError) {
+      // A single playlist's 403 must never surface as a 500. Both the /items
+      // and /playlists/{id} fallback already 403ing is handled inside
+      // fetchPlaylistTracks (returns forbidden: true); any other 403 still
+      // degrades to a forbidden result with HTTP 200.
+      if (err.status === 403) {
+        const forbiddenResponse = NextResponse.json({
+          tracks: [],
+          forbidden: true,
+          followed: true,
+          total: 0,
+        });
+        mergeRefreshedCookies(forbiddenResponse, auth.refreshedResponse);
+        mergeRefreshedCookies(forbiddenResponse, session.refreshedResponse);
+        return forbiddenResponse;
+      }
+      const is401 = err.status === 401;
+      const status = is401 ? 401 : err.status === 429 ? 429 : err.status === 404 ? 404 : 502;
+      const response = NextResponse.json(
+        {
+          error: is401
+            ? "Spotify session expired — please reconnect"
+            : err.message,
+          sessionExpired: is401,
+          detail: err.detail,
+        },
+        { status }
+      );
+      mergeRefreshedCookies(response, auth.refreshedResponse);
+      mergeRefreshedCookies(response, session.refreshedResponse);
+      return response;
+    }
+    console.error(
+      "[playlist-tracks] unexpected error:",
+      err instanceof Error ? err.message : err
+    );
     return NextResponse.json(
-      { error: `Spotify API error ${res.status}`, detail: text.slice(0, 200) },
-      { status: res.status }
+      { error: "Failed to load playlist tracks from Spotify" },
+      { status: 500 }
     );
   }
-
-  const firstData = (await res.json()) as ItemsPage;
-  const tracks = extractTracks(firstData.items ?? []);
-
-  // Follow next URLs for pagination
-  let nextUrl: string | null = firstData.next;
-  let apiCalls = 1;
-  const MAX_API_CALLS = 20;
-
-  while (nextUrl && apiCalls < MAX_API_CALLS) {
-    let pageRes = await fetchPage(nextUrl, accessToken);
-
-    if (pageRes.status === 401) {
-      const refreshed = await refreshOn401(request);
-      if (refreshed.token) {
-        accessToken = refreshed.token;
-        tokenRefreshResponse = refreshed.refreshedResponse;
-        pageRes = await fetchPage(nextUrl, accessToken);
-      }
-    }
-
-    if (!pageRes.ok) {
-      const text = await pageRes.text().catch(() => "");
-      console.error("[playlist-tracks] pagination error:", pageRes.status, "body:", text.slice(0, 200));
-      break;
-    }
-
-    const pageData = (await pageRes.json()) as ItemsPage;
-    tracks.push(...extractTracks(pageData.items ?? []));
-    apiCalls++;
-    nextUrl = pageData.next;
-  }
-
-  const response = NextResponse.json({ tracks });
-  mergeRefreshedCookies(response, tokenRefreshResponse);
-  return response;
 }

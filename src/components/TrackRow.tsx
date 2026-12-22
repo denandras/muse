@@ -1,9 +1,8 @@
 "use client";
 
-import { Play, Pause, Music, Check, Pencil } from "lucide-react";
+import { ExternalLink, Music, Check, Pencil } from "lucide-react";
 import { motion } from "framer-motion";
 import type { Track } from "@/lib/types";
-import { usePlayback } from "@/lib/playback";
 import StarRating from "./StarRating";
 import FavoriteToggle from "./FavoriteToggle";
 import GenreBadge from "./GenreBadge";
@@ -15,36 +14,14 @@ import MoodBadge from "./MoodBadge";
  * Every track has TWO numbers:
  *
  * 1. Stable identifier — `track.id` (DB UUID).
- *    This is the same in every view. It is used as the React key and for
- *    dedup / equality checks. It never changes and is never displayed.
+ *    Used as the React key and for dedup / equality checks; never displayed.
  *
  * 2. Display number — `displayNumber` prop (1-based, human-visible).
- *    Context-dependent, computed deterministically by the PARENT:
+ *    Context-dependent: `track_number` inside an album, or a 1-based list
+ *    position in a standalone track list.
  *
- *    a) Album tracklist (inside AlbumRow):
- *       Use `track.track_number` (Spotify's position on the album disc).
- *       Fallback when track_number is null (pre-backfill rows): 1-based
- *       index within the album's sorted (disc_number, track_number) list.
- *       This is the track's "real" position on the album and is stable
- *       across re-syncs.
- *
- *    b) Standalone track list (library tracks view, liked songs, singles
- *       shown as individual tracks): 1-based sequential position within
- *       the full filtered + sorted + paginated view, computed as
- *       `pageOffset + indexInPage + 1` (e.g. page 2 of 50 → 51, 52, …).
- *       This is a list-position, not a stable property — it recomputes
- *       when filters or sort order change, which is the desired behavior
- *       ("handles reordering gracefully").
- *
- * Rules:
- *  - No duplicate display numbers within a single rendered list.
- *  - No skipped numbers (sequential lists are contiguous; album lists
- *    use Spotify's track_number which may have gaps if the source album
- *    has gaps — that's accurate, not a bug).
- *  - The same track may show different display numbers in different
- *    contexts (e.g. track 3 on an album vs. position 47 in liked songs).
- *    That's correct — the number reflects the context, not the identity.
- *  - The stable `track.id` is always the same regardless of context.
+ * Playback was removed: Muse is a Spotify reader. The only action on the
+ * right is "Open in Spotify" (an external link), never an in-app Play button.
  */
 interface TrackRowProps {
   track: Track;
@@ -58,13 +35,6 @@ interface TrackRowProps {
   readOnly?: boolean;
   /** Show the "In Liked Songs" badge. Default true; set false on the Liked page. */
   showLikedBadge?: boolean;
-  /**
-   * The list of tracks this row belongs to (e.g. all visible tracks on the
-   * current page, or all tracks in an album). When provided, clicking play
-   * uses playFromList to populate the full queue so next/previous navigate
-   * the entire list. When omitted, falls back to single-track play().
-   */
-  queueTracks?: Track[];
 }
 
 export default function TrackRow({
@@ -77,38 +47,7 @@ export default function TrackRow({
   indent = 0,
   readOnly = false,
   showLikedBadge = true,
-  queueTracks,
 }: TrackRowProps) {
-  const { play, playFromList, pause, isPlaying, currentTrackId } = usePlayback();
-
-  const isCurrent = currentTrackId === track.id;
-  const isPlayingThis = isCurrent && isPlaying;
-
-  const handlePlay = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (isCurrent) {
-      isPlaying ? pause() : play(track.id, track.title, track.spotify_uri, track.artist, track.album_cover_url);
-    } else if (queueTracks && queueTracks.length > 1) {
-      // Find this track's index in the queue and play from there —
-      // populates the full queue so next/previous navigate the list.
-      const idx = queueTracks.findIndex((t) => t.id === track.id);
-      playFromList(
-        queueTracks
-          .filter((t) => t.spotify_uri)
-          .map((t) => ({
-            id: t.id,
-            title: t.title,
-            spotifyUri: t.spotify_uri,
-            artist: t.artist,
-            albumArt: t.album_cover_url,
-          })),
-        Math.max(0, idx)
-      );
-    } else {
-      play(track.id, track.title, track.spotify_uri, track.artist, track.album_cover_url);
-    }
-  };
-
   return (
     <motion.div
       layout
@@ -151,9 +90,9 @@ export default function TrackRow({
                 e.stopPropagation();
                 onOpenDetail?.();
               }}
-              className={`text-sm font-medium truncate text-left hover:underline min-w-0 ${
-                isCurrent ? "text-success" : "text-cream/90"
-              } ${readOnly ? "cursor-default hover:no-underline" : ""}`}
+              className={`text-sm font-medium truncate text-left hover:underline min-w-0 text-cream/90 ${
+                readOnly ? "cursor-default hover:no-underline" : ""
+              }`}
               disabled={readOnly && !onOpenDetail}
             >
               {track.title}
@@ -210,19 +149,20 @@ export default function TrackRow({
         {/* Stars */}
         <StarRating value={track.stars} onChange={readOnly ? undefined : onRate} readOnly={readOnly} />
 
-        {/* Play button (right side) */}
-        <button
-          type="button"
-          onClick={handlePlay}
-          className="w-8 h-8 flex-shrink-0 rounded-lg flex items-center justify-center bg-cream/[0.06] hover:bg-cream/[0.12] transition-colors"
-          aria-label={isPlayingThis ? "Pause" : "Play"}
-        >
-          {isPlayingThis ? (
-            <Pause size={14} className="text-cream" />
-          ) : (
-            <Play size={14} className="text-cream/70 ml-0.5" />
-          )}
-        </button>
+        {/* Open in Spotify (external link only — no in-app playback) */}
+        {track.spotify_id && (
+          <a
+            href={`https://open.spotify.com/track/${track.spotify_id}`}
+            target="_blank"
+            rel="noopener"
+            onClick={(e) => e.stopPropagation()}
+            className="w-8 h-8 flex-shrink-0 rounded-lg flex items-center justify-center bg-cream/[0.06] hover:bg-cream/[0.12] transition-colors"
+            aria-label="Open in Spotify"
+            title="Open in Spotify"
+          >
+            <ExternalLink size={14} className="text-cream/70" />
+          </a>
+        )}
       </div>
     </motion.div>
   );
