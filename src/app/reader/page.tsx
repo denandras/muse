@@ -94,16 +94,36 @@ function formatSyncedAt(iso: string | null): string {
   });
 }
 
-/** Local HH:MM for a quota reset time (e.g. "16:10"). */
-function formatResetTime(iso: string | null | undefined): string {
+/**
+ * Human phrasing for a quota reset moment, in the viewer's local time:
+ * "at 16:10" (today), "tomorrow at 16:10", or "Thu 25 Dec at 16:10".
+ * Empty when the moment is missing, invalid or already past.
+ */
+function formatResetTime(
+  iso: string | null | undefined,
+  now: Date = new Date()
+): string {
   if (!iso) return "";
   const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  return d.toLocaleTimeString(undefined, {
+  if (Number.isNaN(d.getTime()) || d.getTime() <= now.getTime()) return "";
+  const time = d.toLocaleTimeString(undefined, {
     hour: "2-digit",
     minute: "2-digit",
     hour12: false,
   });
+  const dayStart = (x: Date) =>
+    new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const dayDiff = Math.round(
+    (dayStart(d) - dayStart(now)) / (24 * 60 * 60 * 1000)
+  );
+  if (dayDiff <= 0) return `at ${time}`;
+  if (dayDiff === 1) return `tomorrow at ${time}`;
+  const date = d.toLocaleDateString(undefined, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+  });
+  return `${date} at ${time}`;
 }
 
 function syncProgressPercent(progress: SyncProgress | null): number {
@@ -753,7 +773,7 @@ export default function LibraryPage() {
           Spotify quota reached — album track lists are pending (
           {`${pendingAlbumTracks}/${albumsTotal}`}).{" "}
           {quotaResetLabel
-            ? `Spotify resets at ${quotaResetLabel} — press Sync then to fill them in.`
+            ? `Spotify resets ${quotaResetLabel} — press Sync then to fill them in.`
             : "Press Sync again later to fill them in."}
         </div>
       )}

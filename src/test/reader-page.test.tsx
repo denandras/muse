@@ -20,6 +20,12 @@ import LibraryPage from "@/app/reader/page";
 
 const originalFetch = globalThis.fetch;
 
+/** A quota reset ~2 h from now, so the notice always sees a future moment. */
+function futureResetIso(): string {
+  return new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
+}
+
+
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -748,7 +754,24 @@ describe("LibraryPage — snapshot reader", () => {
     }
   });
 
-  it("shows a calm quota notice with the reset time when album track lists are pending", async () => {
+  it("says 'tomorrow at HH:MM' when the quota reset falls on the next day", async () => {
+    const tomorrowNoon = new Date();
+    tomorrowNoon.setDate(tomorrowNoon.getDate() + 1);
+    tomorrowNoon.setHours(12, 0, 0, 0);
+    mockSnapshotApi({
+      summaryOverrides: {
+        pendingAlbumTracks: 1,
+        rateLimitedUntil: tomorrowNoon.toISOString(),
+      },
+    });
+    render(<LibraryPage />);
+    await screen.findByText("2 liked");
+
+    const notice = await screen.findByRole("status");
+    expect(notice.textContent).toContain("Spotify resets tomorrow at 12:00");
+  });
+
+  it("answers 'press Sync again later' when the stored reset time is already past", async () => {
     mockSnapshotApi({
       summaryOverrides: {
         pendingAlbumTracks: 1,
@@ -760,10 +783,26 @@ describe("LibraryPage — snapshot reader", () => {
 
     const notice = await screen.findByRole("status");
     expect(notice.textContent).toContain(
+      "Press Sync again later to fill them in."
+    );
+  });
+
+  it("shows a calm quota notice with the reset time when album track lists are pending", async () => {
+    mockSnapshotApi({
+      summaryOverrides: {
+        pendingAlbumTracks: 1,
+        rateLimitedUntil: futureResetIso(),
+      },
+    });
+    render(<LibraryPage />);
+    await screen.findByText("2 liked");
+
+    const notice = await screen.findByRole("status");
+    expect(notice.textContent).toContain(
       "Spotify quota reached — album track lists are pending (1/1)."
     );
     expect(notice.textContent).toMatch(
-      /Spotify resets at \d{2}:\d{2} — press Sync then to fill them in\./
+      /Spotify resets (at \d{2}:\d{2}|tomorrow at \d{2}:\d{2}) — press Sync then to fill them in\./
     );
     // Calm notice, not an error state.
     expect(screen.queryByRole("alert")).toBeNull();
@@ -778,7 +817,7 @@ describe("LibraryPage — snapshot reader", () => {
     const api = mockSnapshotApi({
       summaryOverrides: {
         pendingAlbumTracks: 1,
-        rateLimitedUntil: "2024-05-03T14:10:00.000Z",
+        rateLimitedUntil: futureResetIso(),
       },
       syncResponses: [
         {
@@ -787,7 +826,7 @@ describe("LibraryPage — snapshot reader", () => {
           incomplete: true,
           pendingAlbums: 1,
           pendingPlaylists: 0,
-          rateLimitedUntil: "2024-05-03T14:10:00.000Z",
+          rateLimitedUntil: futureResetIso(),
           albumDone: 0,
           albumTotal: 1,
           playlistDone: 2,
@@ -813,7 +852,9 @@ describe("LibraryPage — snapshot reader", () => {
     ).not.toBeDisabled();
     const notice = screen.getByRole("status");
     expect(notice.textContent).toContain("Spotify quota reached");
-    expect(notice.textContent).toMatch(/Spotify resets at \d{2}:\d{2}/);
+    expect(notice.textContent).toMatch(
+      /Spotify resets (at \d{2}:\d{2}|tomorrow at \d{2}:\d{2})/
+    );
     expect(screen.queryByText(/Sync failed/i)).toBeNull();
   });
 
@@ -821,7 +862,7 @@ describe("LibraryPage — snapshot reader", () => {
     mockSnapshotApi({
       summaryOverrides: {
         pendingAlbumTracks: 1,
-        rateLimitedUntil: "2024-05-03T14:10:00.000Z",
+        rateLimitedUntil: futureResetIso(),
         albumTrackCounts: { a1: 0 },
       },
       albumTracksMissing: true,
@@ -835,7 +876,7 @@ describe("LibraryPage — snapshot reader", () => {
 
     expect(
       await screen.findByText(
-        /Track list pending — Spotify quota \(resets \d{2}:\d{2}\)/
+        /Track list pending — Spotify quota \(resets (at \d{2}:\d{2}|tomorrow at \d{2}:\d{2})\)/
       )
     ).toBeInTheDocument();
     expect(
