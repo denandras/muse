@@ -168,6 +168,8 @@ export interface SyncProgress {
   syncedAt?: string;
   /** Human-readable progress line, e.g. "Reading your library (liked 900/1761)…". */
   label?: string;
+  /** Overall sync completion, 0–100 (summary 0–30, album/playlist tracks 30–100). */
+  percent?: number;
   /** True when the sync finalized without every track list (quota window). */
   incomplete?: boolean;
   pendingAlbums: number;
@@ -640,6 +642,81 @@ export function summaryProgressLabel(progress: SnapshotSummaryProgress): string 
   }
 }
 
+/** Share of the overall sync percent spent on reading the library (summary). */
+const SUMMARY_STAGE_PERCENT = 30;
+
+const SUMMARY_SECTION_ORDER: readonly SnapshotSummarySection[] = [
+  "liked",
+  "albums",
+  "playlists",
+  "artists",
+  "recent",
+];
+
+function fraction(done: number, total: number): number {
+  if (!Number.isFinite(done) || !Number.isFinite(total) || total <= 0) return 0;
+  return Math.max(0, Math.min(1, done / total));
+}
+
+/** 0..1 completion of the summary phase — each of the five sections counts 1/5. */
+export function summaryProgressFraction(
+  progress: SnapshotSummaryProgress
+): number {
+  if (progress.section === "done") return 1;
+  const index = SUMMARY_SECTION_ORDER.indexOf(progress.section);
+  if (index < 0) return 0;
+  let within = 0;
+  switch (progress.section) {
+    case "liked":
+      within = fraction(progress.likedOffset, progress.totals.liked);
+      break;
+    case "albums":
+      within = fraction(progress.albumsOffset, progress.totals.albums);
+      break;
+    case "playlists":
+      within = fraction(progress.playlistsOffset, progress.totals.playlists);
+      break;
+    // artists (one cursor page at a time) and recent (single page) are too
+    // short to measure — they count as done when the section flips.
+    default:
+      within = 0;
+  }
+  return (index + within) / SUMMARY_SECTION_ORDER.length;
+}
+
+/**
+ * Overall sync percent, 0–100: the summary phase fills 0–30 (five equal
+ * sections), album + playlist track hydration fills 30–100 by items done.
+ */
+export function overallSyncPercent(args: {
+  phase: SnapshotSyncPhase;
+  done?: boolean;
+  summaryFraction?: number;
+  albumDone: number;
+  albumTotal: number;
+  playlistDone: number;
+  playlistTotal: number;
+}): number {
+  if (args.done) return 100;
+  if (args.phase === "finalize") return 100;
+  if (args.phase === "summary") {
+    return Math.max(
+      0,
+      Math.min(
+        SUMMARY_STAGE_PERCENT,
+        Math.floor((args.summaryFraction ?? 0) * SUMMARY_STAGE_PERCENT)
+      )
+    );
+  }
+  const total = args.albumTotal + args.playlistTotal;
+  const done = Math.min(args.albumDone + args.playlistDone, total);
+  if (total <= 0) return SUMMARY_STAGE_PERCENT;
+  const span = 100 - SUMMARY_STAGE_PERCENT;
+  return (
+    SUMMARY_STAGE_PERCENT + Math.min(span, Math.floor((span * done) / total))
+  );
+}
+
 export interface RunSyncChunkArgs {
   userId: string;
   session: SpotifySession;
@@ -1020,6 +1097,7 @@ export async function runSnapshotSyncChunk(
         ? { rateLimitedUntil: finalState.rateLimitedUntil }
         : {}),
       label: incomplete ? "Finishing partial sync…" : "Finishing sync…",
+      percent: 100,
     };
   }
 
@@ -1045,6 +1123,13 @@ export async function runSnapshotSyncChunk(
       phase === "albums"
         ? `Fetching album tracks ${nextState.albumDone}/${nextState.albumTotal}…`
         : `Fetching playlist tracks ${nextState.playlistDone}/${nextState.playlistTotal}…`,
+    percent: overallSyncPercent({
+      phase,
+      albumDone: nextState.albumDone,
+      albumTotal: nextState.albumTotal,
+      playlistDone: nextState.playlistDone,
+      playlistTotal: nextState.playlistTotal,
+    }),
   };
 }
 
@@ -1123,6 +1208,14 @@ async function runSummaryPhase(args: {
     playlistTotal: state.playlistTotal,
     counts: data.counts,
     label: summaryProgressLabel(progress),
+    percent: overallSyncPercent({
+      phase: "summary",
+      summaryFraction: summaryProgressFraction(progress),
+      albumDone: state.albumDone,
+      albumTotal: state.albumTotal,
+      playlistDone: state.playlistDone,
+      playlistTotal: state.playlistTotal,
+    }),
     pendingAlbums: state.pendingAlbums.length,
     pendingPlaylists: state.pendingPlaylists.length,
     ...(state.rateLimitedUntil
@@ -1271,6 +1364,7 @@ async function runSummaryPhase(args: {
         ? { rateLimitedUntil: finalState.rateLimitedUntil }
         : {}),
       label: "Finishing sync…",
+      percent: 100,
     };
   }
 
@@ -1288,6 +1382,14 @@ async function runSummaryPhase(args: {
     ...(state.rateLimitedUntil
       ? { rateLimitedUntil: state.rateLimitedUntil }
       : {}),
-    label: "Reading your library…",
+    label: "Reading your library (track lists next)…",
+    percent: overallSyncPercent({
+      phase: "summary",
+      summaryFraction: 1,
+      albumDone: 0,
+      albumTotal: state.albumTotal,
+      playlistDone: 0,
+      playlistTotal: state.playlistTotal,
+    }),
   };
 }

@@ -473,6 +473,48 @@ describe("LibraryPage — snapshot reader", () => {
     expect(api.getSummaryCalls()).toBe(2);
   });
 
+  it("shows a percentage and progress bar while the first sync runs", async () => {
+    const api = mockSnapshotApi({
+      firstSummaryNoSnapshot: true,
+      deferSyncCall: 2,
+      syncResponses: [
+        {
+          done: false,
+          phase: "summary",
+          albumDone: 0,
+          albumTotal: 1,
+          playlistDone: 0,
+          playlistTotal: 2,
+          label: "Reading your library (liked 900/1761)…",
+          percent: 7,
+        },
+        {
+          done: true,
+          phase: "finalize",
+          albumDone: 1,
+          albumTotal: 1,
+          playlistDone: 2,
+          playlistTotal: 2,
+          percent: 100,
+          syncedAt: "2024-05-02T11:00:00.000Z",
+        },
+      ],
+    });
+    render(<LibraryPage />);
+
+    const bar = await screen.findByRole("progressbar", {
+      name: "Sync progress",
+    });
+    expect(bar).toHaveAttribute("aria-valuenow", "7");
+    expect(screen.getByText("7%")).toBeInTheDocument();
+    expect(
+      screen.getByText("No snapshot yet — Sync your Spotify library")
+    ).toBeInTheDocument();
+
+    api.releaseSync();
+    await screen.findByText("2 liked");
+  });
+
   it("Sync button runs the POST loop, shows album progress and reloads after done", async () => {
     const api = mockSnapshotApi({
       deferSyncCall: 2,

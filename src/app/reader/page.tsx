@@ -106,8 +106,16 @@ function formatResetTime(iso: string | null | undefined): string {
   });
 }
 
+function syncProgressPercent(progress: SyncProgress | null): number {
+  if (!progress) return 0;
+  if (typeof progress.percent === "number" && Number.isFinite(progress.percent)) {
+    return Math.max(0, Math.min(100, Math.round(progress.percent)));
+  }
+  return progress.done ? 100 : 0;
+}
+
 function syncProgressLabel(progress: SyncProgress | null): string {
-  if (!progress) return "Starting sync…";
+  if (!progress) return "Connecting to Spotify…";
   if (progress.label) return progress.label;
   switch (progress.phase) {
     case "summary":
@@ -625,9 +633,17 @@ export default function LibraryPage() {
             </p>
           </div>
           {syncing && (
-            <div className="flex items-center gap-2 text-sm text-cream/60">
-              <Loader2 size={14} className="animate-spin" />
-              <span>{syncProgressLabel(syncProgress)}</span>
+            <div className="w-full flex flex-col gap-2">
+              <div className="flex items-center gap-2 text-sm text-cream/60">
+                <Loader2 size={14} className="animate-spin flex-shrink-0" />
+                <span className="flex-1 text-left">
+                  {syncProgressLabel(syncProgress)}
+                </span>
+                <span className="text-xs font-medium tabular-nums text-spotify flex-shrink-0">
+                  {syncProgressPercent(syncProgress)}%
+                </span>
+              </div>
+              <SyncProgressTrack percent={syncProgressPercent(syncProgress)} />
             </div>
           )}
           {syncError && !syncing && (
@@ -714,6 +730,9 @@ export default function LibraryPage() {
             <span className="ml-2 inline-flex items-center gap-1.5 text-cream/40">
               <Loader2 size={11} className="animate-spin" />
               {syncProgressLabel(syncProgress)}
+              <span className="tabular-nums text-spotify">
+                {syncProgressPercent(syncProgress)}%
+              </span>
             </span>
           )}
           {syncError && !syncing && (
@@ -1155,6 +1174,24 @@ export default function LibraryPage() {
 }
 
 // ── Reader row components ────────────────────────────────────────────────────
+
+function SyncProgressTrack({ percent }: { percent: number }) {
+  return (
+    <div
+      role="progressbar"
+      aria-label="Sync progress"
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={percent}
+      className="w-full h-1.5 rounded-full bg-cream/[0.08] overflow-hidden"
+    >
+      <div
+        className="h-full rounded-full bg-spotify transition-[width] duration-500 ease-out"
+        style={{ width: `${percent}%` }}
+      />
+    </div>
+  );
+}
 
 function SpotifyLink({
   href,

@@ -17,12 +17,14 @@ import {
   normalizeSnapshotData,
   normalizeSyncState,
   normalizeSummaryProgress,
+  overallSyncPercent,
   paginateSnapshotTracks,
   parseIdsParam,
   parseOffsetLimit,
   pickAlbumTracks,
   pickPlaylistTracks,
   runSnapshotSyncChunk,
+  summaryProgressFraction,
   SNAPSHOT_TRACKS_MAX_LIMIT,
   SYNC_CHUNK_BUDGET_MS,
   emptySnapshotData,
@@ -1483,5 +1485,130 @@ describe("runSnapshotSyncChunk — resumable snapshot sync", () => {
     // 1761 liked + 616 album tracks + 151 playlist tracks, all unique ids.
     expect(summary.trackTotal).toBe(1761 + 616 + 151);
     expect(summary.syncInProgress).toBe(false);
+  });
+});
+
+describe("sync percent helpers", () => {
+  it("splits the summary phase into 0–30 % and hydration into 30–100 %", () => {
+    const base = {
+      albumDone: 0,
+      albumTotal: 0,
+      playlistDone: 0,
+      playlistTotal: 0,
+    };
+    expect(
+      overallSyncPercent({ ...base, phase: "summary", summaryFraction: 0 })
+    ).toBe(0);
+    expect(
+      overallSyncPercent({ ...base, phase: "summary", summaryFraction: 0.5 })
+    ).toBe(15);
+    expect(
+      overallSyncPercent({ ...base, phase: "summary", summaryFraction: 1 })
+    ).toBe(30);
+
+    // 24 of 61 hydrated items → 30 + floor(70 * 24/61) = 57.
+    expect(
+      overallSyncPercent({
+        phase: "albums",
+        albumDone: 24,
+        albumTotal: 61,
+        playlistDone: 0,
+        playlistTotal: 0,
+      })
+    ).toBe(57);
+    expect(
+      overallSyncPercent({
+        phase: "playlists",
+        albumDone: 61,
+        albumTotal: 61,
+        playlistDone: 4,
+        playlistTotal: 10,
+      })
+    ).toBe(30 + Math.floor((70 * 65) / 71));
+    expect(
+      overallSyncPercent({
+        phase: "albums",
+        albumDone: 61,
+        albumTotal: 61,
+        playlistDone: 10,
+        playlistTotal: 10,
+      })
+    ).toBe(100);
+    expect(
+      overallSyncPercent({
+        phase: "finalize",
+        done: true,
+        albumDone: 61,
+        albumTotal: 61,
+        playlistDone: 10,
+        playlistTotal: 10,
+      })
+    ).toBe(100);
+  });
+
+  it("measures the summary phase as five equal sections", () => {
+    const empty = {
+      section: "liked" as const,
+      likedOffset: 0,
+      albumsOffset: 0,
+      playlistsOffset: 0,
+      artistsAfter: null,
+      recentDone: false,
+      totals: { liked: 1000, albums: 500, playlists: 100, artists: 50, recent: 50 },
+    };
+    expect(summaryProgressFraction(empty)).toBe(0);
+    expect(
+      summaryProgressFraction({ ...empty, likedOffset: 500 })
+    ).toBeCloseTo(0.1);
+    expect(
+      summaryProgressFraction({ ...empty, section: "albums", likedOffset: 1000 })
+    ).toBeCloseTo(0.2);
+    expect(
+      summaryProgressFraction({
+        ...empty,
+        section: "done",
+        likedOffset: 1000,
+      })
+    ).toBe(1);
+  });
+
+  it("a real sync loop carries a percent that only grows and ends at 100", async () => {
+    mockSpotifyApi();
+    const fake = makeFakeStore();
+    const session = makeSession();
+    const now = () => Date.parse("2024-05-02T10:00:00Z");
+
+    const percents: number[] = [];
+    let r = await runSnapshotSyncChunk({
+      userId: "u1",
+      session,
+      store: fake.store,
+      albumBatch: 1,
+      playlistBatch: 1,
+      concurrency: 1,
+      now,
+    });
+    for (let calls = 0; calls < 20; calls++) {
+      expect(typeof r.percent).toBe("number");
+      percents.push(r.percent as number);
+      if (r.done) break;
+      r = await runSnapshotSyncChunk({
+        userId: "u1",
+        session,
+        store: fake.store,
+        cursor: "continue",
+        albumBatch: 1,
+        playlistBatch: 1,
+        concurrency: 1,
+        now,
+      });
+    }
+
+    expect(percents.length).toBeGreaterThan(2);
+    expect(percents[0]).toBeLessThanOrEqual(30);
+    for (let i = 1; i < percents.length; i++) {
+      expect(percents[i]).toBeGreaterThanOrEqual(percents[i - 1]);
+    }
+    expect(percents[percents.length - 1]).toBe(100);
   });
 });
