@@ -445,6 +445,15 @@ export interface SpotifyFetchOptions {
   maxRetries?: number;
   maxPages?: number;
   fetchImpl?: typeof fetch;
+  /** Debug hook: called after every HTTP attempt (status or transport error). */
+  onResponse?: (info: {
+    url: string;
+    status: number | null;
+    ms: number;
+    attempt: number;
+    retryAfter: string | null;
+    error?: string;
+  }) => void;
 }
 
 export function sleep(ms: number): Promise<void> {
@@ -469,9 +478,30 @@ export async function spotifyGetJson<T>(
   let refreshed = false;
 
   for (;;) {
-    const res = await fetchImpl(url, {
-      headers: { Authorization: `Bearer ${session.token}` },
-      cache: "no-store",
+    const t0 = Date.now();
+    let res: Response;
+    try {
+      res = await fetchImpl(url, {
+        headers: { Authorization: `Bearer ${session.token}` },
+        cache: "no-store",
+      });
+    } catch (err) {
+      opts.onResponse?.({
+        url,
+        status: null,
+        ms: Date.now() - t0,
+        attempt: attempts,
+        retryAfter: null,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
+    }
+    opts.onResponse?.({
+      url,
+      status: res.status,
+      ms: Date.now() - t0,
+      attempt: attempts,
+      retryAfter: res.headers.get("retry-after"),
     });
 
     if (res.status === 429) {

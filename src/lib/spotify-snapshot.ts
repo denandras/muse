@@ -661,6 +661,14 @@ export async function runSnapshotSyncChunk(
   // Wall-clock deadline for this chunk — well below Cloudflare's 100 s 524.
   const deadline = now() + budgetMs;
   const log = args.log ?? (() => {});
+  const loggedFetchOpts: SpotifyFetchOptions = args.log
+    ? {
+        ...fetchOpts,
+        onResponse: (info) => {
+          void log("http", info);
+        },
+      }
+    : fetchOpts;
   await log("chunk:load:start");
   const row = await store.load(userId);
   await log("chunk:load:end", {
@@ -757,7 +765,7 @@ export async function runSnapshotSyncChunk(
         const itemStart = now();
         try {
           await log("album:start", { albumId });
-          const res = await fetchAlbumTracks(session, albumId, fetchOpts);
+          const res = await fetchAlbumTracks(session, albumId, loggedFetchOpts);
           const album = albumsById.get(albumId);
           albumTracks[albumId] = res.tracks.map((t) =>
             enrichAlbumTrack(t, album)
@@ -802,7 +810,7 @@ export async function runSnapshotSyncChunk(
         async (plId) => {
           if (fatal) return;
           try {
-            const res = await fetchPlaylistTracks(session, plId, fetchOpts);
+            const res = await fetchPlaylistTracks(session, plId, loggedFetchOpts);
             if (res.forbidden) {
               forbiddenPlaylists[plId] = true;
               playlistTracks[plId] = [];
