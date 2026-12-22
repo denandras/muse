@@ -14,7 +14,11 @@
  *
  * Features:
  *   - Pure data mappers (unit tested in src/test/spotify-reader.test.ts).
- *   - Pagination: follows `next` until the last page (bounded by maxPages).
+ *   - Pagination: list endpoints (/me/tracks, /me/albums, /me/playlists) are
+ *     read with parallel offset pages (page 1 learns `total`, the remaining
+ *     offsets are fetched concurrently in a bounded pool, order preserved);
+ *     cursor-based endpoints (/me/following) and per-album/playlist track
+ *     lists follow `next` until the last page.
  *   - Rate limits: HTTP 429 retries honoring Retry-After (bounded).
  *   - Token refresh: a 401 triggers one refresh through the session's
  *     `refresh()` callback, then retries the exact request.
@@ -520,7 +524,7 @@ export async function spotifyGetJson<T>(
   }
 }
 
-interface PageExtraction {
+export interface PageExtraction {
   items: unknown[];
   next?: string | null;
   total?: number;
@@ -569,6 +573,155 @@ function standardPageExtract(page: unknown): PageExtraction {
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
+// Parallel offset paging (limit/offset endpoints)
+// ──────────────────────────────────────────────────────────────────────────────
+
+export const SPOTIFY_PAGE_LIMIT = 50;
+export const SPOTIFY_PAGE_CONCURRENCY = 5;
+
+export interface OffsetPageBatchResult<T> {
+  items: T[];
+  /** Collection total reported by Spotify (falls back to items seen). */
+  total: number;
+  /** Offset to continue reading from; >= total once `done`. */
+  nextOffset: number;
+  done: boolean;
+}
+
+export interface OffsetPagingSpec<T> {
+  /** Builds the page URL for a given offset. */
+  urlFor: (offset: number) => string;
+  /** Extracts items/next/total out of a raw page. */
+  extract: (page: unknown) => PageExtraction;
+  /** Maps one raw item (return null to drop it). */
+  map: (raw: unknown) => T | null;
+  pageSize?: number;
+  concurrency?: number;
+  startOffset?: number;
+  /** Maximum pages to request in this call (default: all remaining). */
+  maxPages?: number;
+  opts?: SpotifyFetchOptions;
+}
+
+/** Bounded worker pool that preserves result order. */
+async function mapPool<T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const runners: Promise<void>[] = [];
+  const count = Math.max(1, Math.min(concurrency, items.length));
+  for (let i = 0; i < count; i++) {
+    runners.push(
+      (async () => {
+        for (;;) {
+          const idx = next++;
+          if (idx >= items.length) return;
+          results[idx] = await worker(items[idx], idx);
+        }
+      })()
+    );
+  }
+  await Promise.all(runners);
+  return results;
+}
+
+/**
+ * Fetches one bounded batch of offset pages, starting at `startOffset`.
+ *
+ * The page at `startOffset` is fetched first to learn `total`; the remaining
+ * offsets of the batch are then requested CONCURRENTLY through a bounded pool
+ * and the items are concatenated in offset order. Every page goes through
+ * `spotifyGetJson`, so 429 Retry-After / 401 token refresh apply per page.
+ * A page that fails (after its retries) rejects the whole batch — callers
+ * never get a silently truncated list back.
+ */
+export async function spotifyGetOffsetPageBatch<T>(
+  session: SpotifySession,
+  spec: OffsetPagingSpec<T>
+): Promise<OffsetPageBatchResult<T>> {
+  const pageSize = Math.max(1, Math.floor(spec.pageSize ?? SPOTIFY_PAGE_LIMIT));
+  const concurrency = Math.max(
+    1,
+    Math.floor(spec.concurrency ?? SPOTIFY_PAGE_CONCURRENCY)
+  );
+  const startOffset = Math.max(0, Math.floor(spec.startOffset ?? 0));
+  const maxPages =
+    spec.maxPages && spec.maxPages > 0
+      ? Math.max(1, Math.floor(spec.maxPages))
+      : Infinity;
+  const fetchOpts = spec.opts ?? {};
+
+  const mapPage = (rawItems: unknown[]): T[] => {
+    const out: T[] = [];
+    for (const raw of rawItems) {
+      const mapped = spec.map(raw);
+      if (mapped) out.push(mapped);
+    }
+    return out;
+  };
+
+  // First page of this batch: also reports the collection total.
+  const firstPage = await spotifyGetJson<unknown>(
+    session,
+    spec.urlFor(startOffset),
+    fetchOpts
+  );
+  const firstPart = spec.extract(firstPage);
+  const hasTotal = typeof firstPart.total === "number";
+  const total = hasTotal
+    ? (firstPart.total as number)
+    : startOffset + firstPart.items.length;
+
+  const chunks: T[][] = [mapPage(firstPart.items)];
+
+  if (hasTotal && total > startOffset) {
+    const remainingPages = Math.ceil((total - startOffset) / pageSize);
+    const batchPages = Math.min(remainingPages, maxPages);
+    const offsets: number[] = [];
+    for (let i = 1; i < batchPages; i++) {
+      offsets.push(startOffset + i * pageSize);
+    }
+    if (offsets.length > 0) {
+      const rest = await mapPool(offsets, concurrency, async (offset) => {
+        const page = await spotifyGetJson<unknown>(
+          session,
+          spec.urlFor(offset),
+          fetchOpts
+        );
+        return mapPage(spec.extract(page).items);
+      });
+      chunks.push(...rest);
+    }
+  }
+
+  const pagesFetched = chunks.length;
+  const nextOffset = startOffset + pagesFetched * pageSize;
+  const done = !hasTotal || nextOffset >= total;
+
+  return {
+    items: chunks.flat(),
+    total,
+    nextOffset,
+    done,
+  };
+}
+
+/** First-wins de-dupe by `id`, preserving order. */
+export function dedupeById<T extends { id: string }>(items: T[]): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const item of items) {
+    if (!item || !item.id || seen.has(item.id)) continue;
+    seen.add(item.id);
+    out.push(item);
+  }
+  return out;
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
 // Section fetchers (all Spotify Web API reads)
 // ──────────────────────────────────────────────────────────────────────────────
 
@@ -589,18 +742,81 @@ export async function fetchLikedFirstPage(
   return { items, total: part.total ?? items.length };
 }
 
-/** All liked songs, following `next` to the last page. */
+export interface ListPageBatchOptions {
+  /** Offset to start reading from (default 0). */
+  offset?: number;
+  /** Max pages to request in this call (default: all remaining pages). */
+  maxPages?: number;
+  /** Parallel page requests (default SPOTIFY_PAGE_CONCURRENCY). */
+  concurrency?: number;
+  fetchOpts?: SpotifyFetchOptions;
+}
+
+export interface ListPageBatch<T> {
+  items: T[];
+  total: number;
+  nextOffset: number;
+  done: boolean;
+}
+
+/** One bounded, parallel batch of liked songs starting at `offset`. */
+export async function fetchLikedTracksPageBatch(
+  session: SpotifySession,
+  options: ListPageBatchOptions = {}
+): Promise<ListPageBatch<ReaderTrack>> {
+  return spotifyGetOffsetPageBatch<ReaderTrack>(session, {
+    urlFor: (offset) =>
+      `${API}/me/tracks?limit=${SPOTIFY_PAGE_LIMIT}&offset=${offset}`,
+    extract: standardPageExtract,
+    map: mapLikedItem,
+    startOffset: options.offset,
+    maxPages: options.maxPages,
+    concurrency: options.concurrency,
+    opts: options.fetchOpts,
+  });
+}
+
+/** One bounded, parallel batch of saved albums starting at `offset`. */
+export async function fetchSavedAlbumsPageBatch(
+  session: SpotifySession,
+  options: ListPageBatchOptions = {}
+): Promise<ListPageBatch<ReaderAlbum>> {
+  return spotifyGetOffsetPageBatch<ReaderAlbum>(session, {
+    urlFor: (offset) =>
+      `${API}/me/albums?limit=${SPOTIFY_PAGE_LIMIT}&offset=${offset}`,
+    extract: standardPageExtract,
+    map: mapAlbumItem,
+    startOffset: options.offset,
+    maxPages: options.maxPages,
+    concurrency: options.concurrency,
+    opts: options.fetchOpts,
+  });
+}
+
+/** One bounded, parallel batch of playlists starting at `offset`. */
+export async function fetchPlaylistsPageBatch(
+  session: SpotifySession,
+  options: ListPageBatchOptions = {}
+): Promise<ListPageBatch<ReaderPlaylist>> {
+  return spotifyGetOffsetPageBatch<ReaderPlaylist>(session, {
+    urlFor: (offset) =>
+      `${API}/me/playlists?limit=${SPOTIFY_PAGE_LIMIT}&offset=${offset}`,
+    extract: standardPageExtract,
+    map: mapPlaylist,
+    startOffset: options.offset,
+    maxPages: options.maxPages,
+    concurrency: options.concurrency,
+    opts: options.fetchOpts,
+  });
+}
+
+/** All liked songs, fetched with parallel offset pages (order preserved). */
 export async function fetchAllLikedTracks(
   session: SpotifySession,
   opts: SpotifyFetchOptions = {}
 ): Promise<{ items: ReaderTrack[]; total: number }> {
-  const res = await spotifyGetAllPages(
-    session,
-    `${API}/me/tracks?limit=50&offset=0`,
-    standardPageExtract,
-    opts
-  );
-  return { items: dedupeTracks(res.items.map(mapLikedItem)), total: res.total };
+  const res = await fetchLikedTracksPageBatch(session, { fetchOpts: opts });
+  return { items: dedupeTracks(res.items), total: res.total };
 }
 
 /** First page of saved albums. */
@@ -614,87 +830,102 @@ export async function fetchSavedAlbumsFirstPage(
     opts
   );
   const part = standardPageExtract(page);
-  const items = dedupeAlbums(part.items.map(mapAlbumItem));
+  const items = dedupeById(
+    part.items
+      .map(mapAlbumItem)
+      .filter((a): a is ReaderAlbum => a !== null)
+  );
   return { items, total: part.total ?? items.length };
 }
 
-/** All saved albums, following `next` to the last page. */
+/** All saved albums, fetched with parallel offset pages (order preserved). */
 export async function fetchAllSavedAlbums(
   session: SpotifySession,
   opts: SpotifyFetchOptions = {}
 ): Promise<{ items: ReaderAlbum[]; total: number }> {
-  const res = await spotifyGetAllPages(
-    session,
-    `${API}/me/albums?limit=50&offset=0`,
-    standardPageExtract,
-    opts
-  );
-  return { items: dedupeAlbums(res.items.map(mapAlbumItem)), total: res.total };
+  const res = await fetchSavedAlbumsPageBatch(session, { fetchOpts: opts });
+  return { items: dedupeById(res.items), total: res.total };
 }
 
-function dedupeAlbums(albums: Array<ReaderAlbum | null>): ReaderAlbum[] {
-  const seen = new Set<string>();
-  const out: ReaderAlbum[] = [];
-  for (const a of albums) {
-    if (!a || seen.has(a.id)) continue;
-    seen.add(a.id);
-    out.push(a);
-  }
-  return out;
-}
-
-/** All playlists (owned + followed), following `next` to the last page. */
+/** All playlists (owned + followed), fetched with parallel offset pages. */
 export async function fetchAllPlaylists(
   session: SpotifySession,
   opts: SpotifyFetchOptions = {}
 ): Promise<{ items: ReaderPlaylist[]; total: number }> {
-  const res = await spotifyGetAllPages(
-    session,
-    `${API}/me/playlists?limit=50&offset=0`,
-    standardPageExtract,
-    opts
-  );
-  const seen = new Set<string>();
-  const items: ReaderPlaylist[] = [];
-  for (const raw of res.items) {
-    const pl = mapPlaylist(raw);
-    if (!pl || seen.has(pl.id)) continue;
-    seen.add(pl.id);
-    items.push(pl);
-  }
-  return { items, total: res.total };
+  const res = await fetchPlaylistsPageBatch(session, { fetchOpts: opts });
+  return { items: dedupeById(res.items), total: res.total };
 }
 
-/** All followed artists, following `next` to the last page. */
+export interface FollowedArtistsPage {
+  items: ReaderArtist[];
+  total: number;
+  /** Cursor for the next page (null on the last page). */
+  nextAfter: string | null;
+}
+
+/**
+ * One page of followed artists. /me/following is cursor-paginated (`after`),
+ * so pages cannot be requested in parallel — it is only a handful of pages.
+ */
+export async function fetchFollowedArtistsPage(
+  session: SpotifySession,
+  after?: string | null,
+  opts: SpotifyFetchOptions = {}
+): Promise<FollowedArtistsPage> {
+  const url = `${API}/me/following?type=artist&limit=50${
+    after ? `&after=${encodeURIComponent(after)}` : ""
+  }`;
+  const page = await spotifyGetJson<unknown>(session, url, opts);
+  const p = asRecord(page);
+  const artists = asRecord(p?.artists);
+  const rawItems = Array.isArray(artists?.items)
+    ? (artists?.items as unknown[])
+    : [];
+  const items = dedupeById(
+    rawItems
+      .map(mapArtist)
+      .filter((a): a is ReaderArtist => a !== null)
+  );
+  const next = asString(artists?.next);
+  let nextAfter: string | null = null;
+  if (next) {
+    try {
+      nextAfter = new URL(next).searchParams.get("after");
+    } catch {
+      nextAfter = null;
+    }
+    if (!nextAfter) {
+      for (let i = rawItems.length - 1; i >= 0 && !nextAfter; i--) {
+        nextAfter = asString(asRecord(rawItems[i])?.id);
+      }
+    }
+  }
+  const total =
+    typeof artists?.total === "number" ? artists.total : items.length;
+  return { items, total, nextAfter };
+}
+
+/** All followed artists, following the `after` cursor to the last page. */
 export async function fetchAllFollowedArtists(
   session: SpotifySession,
   opts: SpotifyFetchOptions = {}
 ): Promise<{ items: ReaderArtist[]; total: number }> {
-  const res = await spotifyGetAllPages(
-    session,
-    `${API}/me/following?type=artist&limit=50`,
-    (page) => {
-      const p = asRecord(page);
-      const artists = asRecord(p?.artists);
-      const items = Array.isArray(artists?.items)
-        ? (artists?.items as unknown[])
-        : [];
-      const next = asString(artists?.next);
-      const total =
-        typeof artists?.total === "number" ? artists.total : undefined;
-      return { items, next, total };
-    },
-    opts
-  );
   const seen = new Set<string>();
   const items: ReaderArtist[] = [];
-  for (const raw of res.items) {
-    const a = mapArtist(raw);
-    if (!a || seen.has(a.id)) continue;
-    seen.add(a.id);
-    items.push(a);
+  let after: string | null = null;
+  let total = 0;
+  for (let pages = 0; pages < 200; pages++) {
+    const res = await fetchFollowedArtistsPage(session, after, opts);
+    for (const a of res.items) {
+      if (seen.has(a.id)) continue;
+      seen.add(a.id);
+      items.push(a);
+    }
+    total = res.total || total;
+    if (!res.nextAfter || res.nextAfter === after) break;
+    after = res.nextAfter;
   }
-  return { items, total: res.total };
+  return { items, total: total || items.length };
 }
 
 /** Recently played tracks (max 50, newest first, as Spotify returns them). */

@@ -7,20 +7,29 @@
  * from the snapshot (summary + paginated flat tracks + lazy album/playlist
  * track chunks) without touching Spotify.
  *
+ * Each POST /api/spotify/snapshot/sync executes ONE time-budgeted chunk
+ * (default 45 s, well below Cloudflare's 100 s 524). List reads use parallel
+ * offset paging; the summary phase is resumable section-by-section and the
+ * album/playlist phases stop picking new ids once the budget is spent, so a
+ * chunk always returns quickly with `done: false` and the client simply calls
+ * again until `done: true`.
+ *
  * This module holds the pure snapshot types/helpers and the chunked sync
  * engine. Persistence lives in src/lib/snapshot-store.ts (Supabase) and the
  * Spotify reads come from src/lib/spotify-reader.ts.
  */
 
 import {
+  dedupeById,
   dedupeTracks,
   fetchAlbumTracks,
-  fetchAllFollowedArtists,
-  fetchAllLikedTracks,
-  fetchAllPlaylists,
-  fetchAllSavedAlbums,
+  fetchFollowedArtistsPage,
+  fetchLikedTracksPageBatch,
   fetchPlaylistTracks,
+  fetchPlaylistsPageBatch,
   fetchRecentlyPlayed,
+  fetchSavedAlbumsPageBatch,
+  SPOTIFY_PAGE_CONCURRENCY,
   SpotifyApiError,
   type ReaderAlbum,
   type ReaderArtist,
@@ -59,8 +68,34 @@ export interface ReaderSnapshotData {
 
 export type SnapshotSyncPhase = "summary" | "albums" | "playlists" | "finalize";
 
+/** Sections read during the summary phase, in order. */
+export type SnapshotSummarySection =
+  | "liked"
+  | "albums"
+  | "playlists"
+  | "artists"
+  | "recent";
+
+/**
+ * Resumable cursor of the summary phase, persisted in `sync_state.summary`.
+ * `section` names the section being read; the matching offset/cursor says
+ * where to pick up next call.
+ */
+export interface SnapshotSummaryProgress {
+  section: SnapshotSummarySection | "done";
+  likedOffset: number;
+  albumsOffset: number;
+  playlistsOffset: number;
+  artistsAfter: string | null;
+  recentDone: boolean;
+  /** Totals reported by Spotify per section (0 until known). */
+  totals: SnapshotCounts;
+}
+
 export interface SnapshotSyncState {
   inProgress: boolean;
+  /** Present while the summary phase is still reading the library. */
+  summary?: SnapshotSummaryProgress;
   pendingAlbums: string[];
   pendingPlaylists: string[];
   albumDone: number;
@@ -122,6 +157,8 @@ export interface SyncProgress {
   playlistTotal: number;
   counts?: SnapshotCounts;
   syncedAt?: string;
+  /** Human-readable progress line, e.g. "Reading your library (liked 900/1761)…". */
+  label?: string;
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -136,6 +173,16 @@ export const SNAPSHOT_TRACKS_MAX_LIMIT = 2000;
 export const SYNC_ALBUM_BATCH = 80;
 export const SYNC_PLAYLIST_BATCH = 40;
 export const SYNC_CONCURRENCY = 6;
+
+/**
+ * Wall-clock budget of ONE sync chunk. Cloudflare answers 524 after 100 s,
+ * so every chunk must return well below that; when the budget runs out the
+ * chunk persists what it has and returns `done: false` (never an error).
+ */
+export const SYNC_CHUNK_BUDGET_MS = 45_000;
+
+/** Offset pages read per summary paging batch (first page + parallel rest). */
+export const SYNC_SUMMARY_BATCH_PAGES = SPOTIFY_PAGE_CONCURRENCY + 1;
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Pure helpers
@@ -195,6 +242,62 @@ export function normalizeSnapshotData(raw: unknown): ReaderSnapshotData {
   };
 }
 
+const SUMMARY_SECTIONS: readonly string[] = [
+  "liked",
+  "albums",
+  "playlists",
+  "artists",
+  "recent",
+  "done",
+];
+
+export function emptySummaryProgress(): SnapshotSummaryProgress {
+  return {
+    section: "liked",
+    likedOffset: 0,
+    albumsOffset: 0,
+    playlistsOffset: 0,
+    artistsAfter: null,
+    recentDone: false,
+    totals: emptyCounts(),
+  };
+}
+
+export function normalizeSummaryProgress(
+  raw: unknown
+): SnapshotSummaryProgress | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const num = (v: unknown) =>
+    typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;
+  const totalsRaw =
+    r.totals && typeof r.totals === "object" && !Array.isArray(r.totals)
+      ? (r.totals as Record<string, unknown>)
+      : {};
+  const section =
+    typeof r.section === "string" && SUMMARY_SECTIONS.includes(r.section)
+      ? (r.section as SnapshotSummaryProgress["section"])
+      : "liked";
+  return {
+    section,
+    likedOffset: num(r.likedOffset),
+    albumsOffset: num(r.albumsOffset),
+    playlistsOffset: num(r.playlistsOffset),
+    artistsAfter:
+      typeof r.artistsAfter === "string" && r.artistsAfter.length > 0
+        ? r.artistsAfter
+        : null,
+    recentDone: r.recentDone === true,
+    totals: {
+      liked: num(totalsRaw.liked),
+      albums: num(totalsRaw.albums),
+      playlists: num(totalsRaw.playlists),
+      artists: num(totalsRaw.artists),
+      recent: num(totalsRaw.recent),
+    },
+  };
+}
+
 export function normalizeSyncState(raw: unknown): SnapshotSyncState | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
@@ -211,6 +314,8 @@ export function normalizeSyncState(raw: unknown): SnapshotSyncState | null {
     playlistDone: num(r.playlistDone),
     playlistTotal: num(r.playlistTotal),
   };
+  const summary = normalizeSummaryProgress(r.summary);
+  if (summary) state.summary = summary;
   const failedAlbums = arr(r.failedAlbums);
   if (failedAlbums.length > 0) state.failedAlbums = failedAlbums;
   const failedPlaylists = arr(r.failedPlaylists);
@@ -287,19 +392,26 @@ export function assembleFlatTracks(
   return dedupeTracks(all);
 }
 
-/** Runs a bounded worker pool over `items`. */
+/**
+ * Runs a bounded worker pool over `items`.
+ * When `shouldStop()` returns true, workers stop picking new items (items
+ * already in flight finish); `shouldStop` is checked before each pick.
+ */
 export async function runPool<T>(
   items: T[],
   concurrency: number,
-  worker: (item: T) => Promise<void>
+  worker: (item: T) => Promise<void>,
+  opts: { shouldStop?: () => boolean } = {}
 ): Promise<void> {
   let next = 0;
+  const stop = opts.shouldStop ?? (() => false);
   const runners: Promise<void>[] = [];
   const count = Math.max(1, Math.min(concurrency, items.length));
   for (let i = 0; i < count; i++) {
     runners.push(
       (async () => {
         for (;;) {
+          if (stop()) return;
           const idx = next++;
           if (idx >= items.length) return;
           await worker(items[idx]);
@@ -449,18 +561,42 @@ export function pickPlaylistTracks(
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
-// Sync engine — one bounded, resumable chunk per call
+// Sync engine — one time-budgeted, resumable chunk per call
 // ──────────────────────────────────────────────────────────────────────────────
 
-async function fetchSummarySection<T>(
-  fn: () => Promise<T>,
-  fallback: T
-): Promise<T> {
-  try {
-    return await fn();
-  } catch (err) {
-    if (err instanceof SpotifyApiError && err.status === 401) throw err;
-    return fallback;
+/** Human-readable progress line for the summary phase. */
+export function summaryProgressLabel(progress: SnapshotSummaryProgress): string {
+  const clamp = (done: number, total: number) => Math.min(done, total);
+  switch (progress.section) {
+    case "liked":
+      return progress.totals.liked > 0
+        ? `Reading your library (liked ${clamp(
+            progress.likedOffset,
+            progress.totals.liked
+          )}/${progress.totals.liked})…`
+        : "Reading your library (liked songs)…";
+    case "albums":
+      return progress.totals.albums > 0
+        ? `Reading your library (saved albums ${clamp(
+            progress.albumsOffset,
+            progress.totals.albums
+          )}/${progress.totals.albums})…`
+        : "Reading your library (saved albums)…";
+    case "playlists":
+      return progress.totals.playlists > 0
+        ? `Reading your library (playlists ${clamp(
+            progress.playlistsOffset,
+            progress.totals.playlists
+          )}/${progress.totals.playlists})…`
+        : "Reading your library (playlists)…";
+    case "artists":
+      return progress.totals.artists > 0
+        ? `Reading your library (followed artists ${progress.totals.artists})…`
+        : "Reading your library (followed artists)…";
+    case "recent":
+      return "Reading your library (recently played)…";
+    case "done":
+      return "Reading your library…";
   }
 }
 
@@ -481,15 +617,24 @@ export interface RunSyncChunkArgs {
   concurrency?: number;
   now?: () => number;
   fetchOpts?: SpotifyFetchOptions;
+  /** Wall-clock budget for this chunk (default SYNC_CHUNK_BUDGET_MS = 45 s). */
+  budgetMs?: number;
+  /** Offset pages per summary paging batch (default SYNC_SUMMARY_BATCH_PAGES). */
+  summaryBatchPages?: number;
 }
 
 /**
- * Performs ONE bounded chunk of a snapshot sync and returns progress.
+ * Performs ONE wall-clock-budgeted chunk of a snapshot sync and returns
+ * progress. Never throws on "out of time": it persists what is done and
+ * returns `{ done: false, ... }`, so the client keeps looping.
  *
- *  - summary phase: fetch liked / albums / playlists / artists / recent,
- *    write the fresh snapshot shell + pending lists to the store.
- *  - albums/playlists phases: hydrate up to `albumBatch` albums and
- *    `playlistBatch` playlists, merge into data, persist, return progress.
+ *  - summary phase: resumable section-by-section read of liked songs (parallel
+ *    offset pages), saved albums, playlists, followed artists and recently
+ *    played. Progress lives in `sync_state.summary`; once all five sections
+ *    are in `data`, `pendingAlbums` / `pendingPlaylists` are built.
+ *  - albums / playlists phases: hydrate up to `albumBatch` albums and
+ *    `playlistBatch` playlists, but workers stop picking new items once the
+ *    budget is spent; merge into data, persist, return progress.
  *  - finalize: when nothing is pending, stamp syncedAt and mark done.
  *
  * Every chunk persists, so a dropped call simply resumes from sync_state on
@@ -507,7 +652,12 @@ export async function runSnapshotSyncChunk(
     concurrency = SYNC_CONCURRENCY,
     now = () => Date.now(),
     fetchOpts = {},
+    budgetMs = SYNC_CHUNK_BUDGET_MS,
+    summaryBatchPages = SYNC_SUMMARY_BATCH_PAGES,
   } = args;
+
+  // Wall-clock deadline for this chunk — well below Cloudflare's 100 s 524.
+  const deadline = now() + budgetMs;
 
   const row = await store.load(userId);
   const existingState = normalizeSyncState(row?.syncState);
@@ -515,30 +665,51 @@ export async function runSnapshotSyncChunk(
     args.restart === true ||
     args.cursor === "start" ||
     !existingState ||
-    existingState.inProgress !== true;
+    existingState.inProgress !== true ||
+    !row?.data;
 
   if (shouldStartFresh) {
-    return startSummaryPhase({
+    return runSummaryPhase({
       userId,
       session,
       store,
       now,
+      deadline,
       fetchOpts,
+      summaryBatchPages,
+      fresh: true,
+      data: null,
+      state: null,
     });
   }
 
   const state = existingState!;
-  if (!row?.data) {
-    // State says in progress but the snapshot body is missing — restart.
-    return startSummaryPhase({ userId, session, store, now, fetchOpts });
+  if (state.summary) {
+    // Summary phase in progress (possibly with section "done" if a previous
+    // call stopped right after the last section) → resume it.
+    return runSummaryPhase({
+      userId,
+      session,
+      store,
+      now,
+      deadline,
+      fetchOpts,
+      summaryBatchPages,
+      fresh: false,
+      data: row!.data,
+      state,
+    });
   }
 
-  const data = row.data;
+  const data = row!.data!;
   const nextState: SnapshotSyncState = {
     ...state,
     pendingAlbums: [...state.pendingAlbums],
     pendingPlaylists: [...state.pendingPlaylists],
   };
+  delete nextState.summary;
+
+  const deadlineReached = () => now() >= deadline;
 
   let albumTracks = { ...(data.albumTracks ?? {}) };
   let playlistTracks = { ...(data.playlistTracks ?? {}) };
@@ -563,22 +734,29 @@ export async function runSnapshotSyncChunk(
   if (albumSlice.length > 0) {
     const albumsById = new Map(data.albums.map((a) => [a.id, a]));
     const attempted = new Set<string>();
-    await runPool(albumSlice, concurrency, async (albumId) => {
-      if (fatal) return;
-      try {
-        const res = await fetchAlbumTracks(session, albumId, fetchOpts);
-        const album = albumsById.get(albumId);
-        albumTracks[albumId] = res.tracks.map((t) => enrichAlbumTrack(t, album));
-        attempted.add(albumId);
-      } catch (err) {
-        if (err instanceof SpotifyApiError && err.status === 401) {
-          fatal = err;
-          return;
+    await runPool(
+      albumSlice,
+      concurrency,
+      async (albumId) => {
+        if (fatal) return;
+        try {
+          const res = await fetchAlbumTracks(session, albumId, fetchOpts);
+          const album = albumsById.get(albumId);
+          albumTracks[albumId] = res.tracks.map((t) =>
+            enrichAlbumTrack(t, album)
+          );
+          attempted.add(albumId);
+        } catch (err) {
+          if (err instanceof SpotifyApiError && err.status === 401) {
+            fatal = err;
+            return;
+          }
+          attempted.add(albumId);
+          failedAlbums.push(albumId);
         }
-        attempted.add(albumId);
-        failedAlbums.push(albumId);
-      }
-    });
+      },
+      { shouldStop: () => fatal !== null || deadlineReached() }
+    );
     nextState.pendingAlbums = nextState.pendingAlbums.filter(
       (id) => !attempted.has(id)
     );
@@ -586,30 +764,35 @@ export async function runSnapshotSyncChunk(
   }
 
   // ── Playlist chunk ─────────────────────────────────────────────────────────
-  if (!fatal) {
+  if (!fatal && !deadlineReached()) {
     const playlistSlice = nextState.pendingPlaylists.slice(0, playlistBatch);
     if (playlistSlice.length > 0) {
       const attempted = new Set<string>();
-      await runPool(playlistSlice, concurrency, async (plId) => {
-        if (fatal) return;
-        try {
-          const res = await fetchPlaylistTracks(session, plId, fetchOpts);
-          if (res.forbidden) {
-            forbiddenPlaylists[plId] = true;
-            playlistTracks[plId] = [];
-          } else {
-            playlistTracks[plId] = leanTracks(res.tracks);
+      await runPool(
+        playlistSlice,
+        concurrency,
+        async (plId) => {
+          if (fatal) return;
+          try {
+            const res = await fetchPlaylistTracks(session, plId, fetchOpts);
+            if (res.forbidden) {
+              forbiddenPlaylists[plId] = true;
+              playlistTracks[plId] = [];
+            } else {
+              playlistTracks[plId] = leanTracks(res.tracks);
+            }
+            attempted.add(plId);
+          } catch (err) {
+            if (err instanceof SpotifyApiError && err.status === 401) {
+              fatal = err;
+              return;
+            }
+            attempted.add(plId);
+            failedPlaylists.push(plId);
           }
-          attempted.add(plId);
-        } catch (err) {
-          if (err instanceof SpotifyApiError && err.status === 401) {
-            fatal = err;
-            return;
-          }
-          attempted.add(plId);
-          failedPlaylists.push(plId);
-        }
-      });
+        },
+        { shouldStop: () => fatal !== null || deadlineReached() }
+      );
       nextState.pendingPlaylists = nextState.pendingPlaylists.filter(
         (id) => !attempted.has(id)
       );
@@ -653,6 +836,7 @@ export async function runSnapshotSyncChunk(
       playlistTotal: finalState.playlistTotal,
       counts: finalData.counts,
       syncedAt: iso,
+      label: "Finishing sync…",
     };
   }
 
@@ -667,76 +851,211 @@ export async function runSnapshotSyncChunk(
     playlistDone: nextState.playlistDone,
     playlistTotal: nextState.playlistTotal,
     counts: mergedData.counts,
+    label:
+      phase === "albums"
+        ? `Fetching album tracks ${nextState.albumDone}/${nextState.albumTotal}…`
+        : `Fetching playlist tracks ${nextState.playlistDone}/${nextState.playlistTotal}…`,
   };
 }
 
-async function startSummaryPhase(args: {
+/**
+ * Summary phase: reads liked songs, saved albums, playlists, followed artists
+ * and recently played into `data`, resumably.
+ *
+ * Progress (`section` + per-section offset/cursor) is persisted in
+ * `sync_state.summary` whenever the wall-clock budget runs out, so the next
+ * call picks up exactly where this one stopped instead of starting over.
+ * When all five sections are in `data`, the pending album/playlist lists are
+ * built and the phase moves on (albums → playlists → finalize).
+ */
+async function runSummaryPhase(args: {
   userId: string;
   session: SpotifySession;
   store: SnapshotStore;
   now: () => number;
+  deadline: number;
   fetchOpts: SpotifyFetchOptions;
+  summaryBatchPages: number;
+  fresh: boolean;
+  data: ReaderSnapshotData | null;
+  state: SnapshotSyncState | null;
 }): Promise<SyncProgress> {
-  const { userId, session, store, now, fetchOpts } = args;
+  const {
+    userId,
+    session,
+    store,
+    now,
+    deadline,
+    fetchOpts,
+    summaryBatchPages,
+    fresh,
+  } = args;
 
-  const [liked, albums, playlists, artists, recent] = await Promise.all([
-    fetchSummarySection(() => fetchAllLikedTracks(session, fetchOpts), {
-      items: [] as ReaderTrack[],
-      total: 0,
-    }),
-    fetchSummarySection(() => fetchAllSavedAlbums(session, fetchOpts), {
-      items: [] as ReaderAlbum[],
-      total: 0,
-    }),
-    fetchSummarySection(() => fetchAllPlaylists(session, fetchOpts), {
-      items: [] as ReaderPlaylist[],
-      total: 0,
-    }),
-    fetchSummarySection(() => fetchAllFollowedArtists(session, fetchOpts), {
-      items: [] as ReaderArtist[],
-      total: 0,
-    }),
-    fetchSummarySection(() => fetchRecentlyPlayed(session, fetchOpts), {
-      items: [] as ReaderPlayedTrack[],
-      total: 0,
-    }),
-  ]);
+  const data: ReaderSnapshotData =
+    fresh || !args.data ? emptySnapshotData() : args.data;
 
-  const data: ReaderSnapshotData = {
-    counts: {
-      liked: liked.total,
-      albums: albums.total,
-      playlists: playlists.total,
-      artists: artists.total,
-      recent: recent.total,
-    },
-    liked: leanTracks(liked.items),
-    albums: albums.items,
-    albumTracks: {},
-    playlists: playlists.items,
-    playlistTracks: {},
-    forbiddenPlaylists: {},
-    artists: artists.items,
-    recent: recent.items.map((t) => leanPlayedTrack(t)),
-    syncedAt: null,
+  let state: SnapshotSyncState;
+  if (fresh || !args.state) {
+    state = {
+      inProgress: true,
+      pendingAlbums: [],
+      pendingPlaylists: [],
+      albumDone: 0,
+      albumTotal: 0,
+      playlistDone: 0,
+      playlistTotal: 0,
+      startedAt: new Date(now()).toISOString(),
+      summary: emptySummaryProgress(),
+    };
+  } else {
+    state = { ...args.state };
+  }
+
+  const progress: SnapshotSummaryProgress = {
+    ...(state.summary ?? emptySummaryProgress()),
+    totals: { ...(state.summary?.totals ?? emptyCounts()) },
   };
 
-  const state: SnapshotSyncState = {
-    inProgress: true,
-    pendingAlbums: albums.items.map((a) => a.id),
-    pendingPlaylists: playlists.items.map((p) => p.id),
-    albumDone: 0,
-    albumTotal: albums.items.length,
-    playlistDone: 0,
-    playlistTotal: playlists.items.length,
-    startedAt: new Date(now()).toISOString(),
+  const maxPages = Math.max(1, Math.floor(summaryBatchPages));
+  const outOfTime = () => now() >= deadline;
+
+  const progressResponse = (): SyncProgress => ({
+    done: false,
+    phase: "summary",
+    albumDone: state.albumDone,
+    albumTotal: state.albumTotal,
+    playlistDone: state.playlistDone,
+    playlistTotal: state.playlistTotal,
+    counts: data.counts,
+    label: summaryProgressLabel(progress),
+  });
+
+  /** Out of time: persist everything read so far and ask for another chunk. */
+  const persistPartial = async (): Promise<SyncProgress> => {
+    state.summary = progress;
+    data.counts = { ...progress.totals };
+    await store.save(userId, {
+      data,
+      syncState: state,
+      syncedAt: data.syncedAt,
+    });
+    return progressResponse();
   };
 
-  if (state.pendingAlbums.length === 0 && state.pendingPlaylists.length === 0) {
+  // ── liked songs (parallel offset pages) ────────────────────────────────────
+  if (progress.section === "liked") {
+    for (;;) {
+      if (outOfTime()) return persistPartial();
+      const batch = await fetchLikedTracksPageBatch(session, {
+        offset: progress.likedOffset,
+        maxPages,
+        fetchOpts,
+      });
+      data.liked.push(...leanTracks(batch.items));
+      progress.totals.liked = batch.total;
+      progress.likedOffset = batch.nextOffset;
+      if (batch.done) {
+        data.liked = dedupeTracks(data.liked);
+        progress.section = "albums";
+        break;
+      }
+    }
+  }
+
+  // ── saved albums (parallel offset pages) ───────────────────────────────────
+  if (progress.section === "albums") {
+    for (;;) {
+      if (outOfTime()) return persistPartial();
+      const batch = await fetchSavedAlbumsPageBatch(session, {
+        offset: progress.albumsOffset,
+        maxPages,
+        fetchOpts,
+      });
+      data.albums.push(...batch.items);
+      progress.totals.albums = batch.total;
+      progress.albumsOffset = batch.nextOffset;
+      if (batch.done) {
+        data.albums = dedupeById(data.albums);
+        progress.section = "playlists";
+        break;
+      }
+    }
+  }
+
+  // ── playlists (parallel offset pages) ──────────────────────────────────────
+  if (progress.section === "playlists") {
+    for (;;) {
+      if (outOfTime()) return persistPartial();
+      const batch = await fetchPlaylistsPageBatch(session, {
+        offset: progress.playlistsOffset,
+        maxPages,
+        fetchOpts,
+      });
+      data.playlists.push(...batch.items);
+      progress.totals.playlists = batch.total;
+      progress.playlistsOffset = batch.nextOffset;
+      if (batch.done) {
+        data.playlists = dedupeById(data.playlists);
+        progress.section = "artists";
+        break;
+      }
+    }
+  }
+
+  // ── followed artists (`after` cursor, a handful of pages) ──────────────────
+  if (progress.section === "artists") {
+    for (;;) {
+      if (outOfTime()) return persistPartial();
+      const page = await fetchFollowedArtistsPage(
+        session,
+        progress.artistsAfter,
+        fetchOpts
+      );
+      data.artists.push(...page.items);
+      progress.totals.artists = page.total;
+      if (
+        !page.nextAfter ||
+        page.nextAfter === progress.artistsAfter ||
+        page.items.length === 0
+      ) {
+        data.artists = dedupeById(data.artists);
+        progress.section = "recent";
+        break;
+      }
+      progress.artistsAfter = page.nextAfter;
+    }
+  }
+
+  // ── recently played (single page) ──────────────────────────────────────────
+  if (progress.section === "recent" && !progress.recentDone) {
+    if (outOfTime()) return persistPartial();
+    const res = await fetchRecentlyPlayed(session, fetchOpts);
+    data.recent.push(...res.items.map(leanPlayedTrack));
+    progress.totals.recent = res.items.length;
+    progress.recentDone = true;
+  }
+
+  // ── All five sections are in `data` → build pending lists ──────────────────
+  data.counts = { ...progress.totals };
+  const albumIds = data.albums.map((a) => a.id);
+  const playlistIds = data.playlists.map((p) => p.id);
+  state.pendingAlbums = albumIds;
+  state.pendingPlaylists = playlistIds;
+  state.albumDone = 0;
+  state.albumTotal = albumIds.length;
+  state.playlistDone = 0;
+  state.playlistTotal = playlistIds.length;
+  delete state.summary;
+
+  if (albumIds.length === 0 && playlistIds.length === 0) {
     const iso = new Date(now()).toISOString();
     const finalData: ReaderSnapshotData = { ...data, syncedAt: iso };
     const finalState: SnapshotSyncState = { ...state, inProgress: false };
-    await store.save(userId, { data: finalData, syncState: finalState, syncedAt: iso });
+    await store.save(userId, {
+      data: finalData,
+      syncState: finalState,
+      syncedAt: iso,
+    });
     return {
       done: true,
       phase: "finalize",
@@ -746,6 +1065,7 @@ async function startSummaryPhase(args: {
       playlistTotal: 0,
       counts: finalData.counts,
       syncedAt: iso,
+      label: "Finishing sync…",
     };
   }
 
@@ -758,5 +1078,6 @@ async function startSummaryPhase(args: {
     playlistDone: 0,
     playlistTotal: state.playlistTotal,
     counts: data.counts,
+    label: "Reading your library…",
   };
 }

@@ -15,7 +15,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import LibraryPage from "@/app/library/page";
 
 const originalFetch = globalThis.fetch;
@@ -119,6 +119,8 @@ interface MockOptions {
   deferSyncCall?: number;
   /** Serve the flat tracks in 3 pages instead of one. */
   pagedTracks?: boolean;
+  /** Answer the first N sync POSTs with a Cloudflare-style 524. */
+  syncHttpFailures?: number;
 }
 
 function wantedUrl(input: unknown): string {
@@ -134,6 +136,7 @@ function mockSnapshotApi(options: MockOptions = {}) {
   const syncBodies: Array<{ cursor?: string | null }> = [];
   let summaryCalls = 0;
   let syncCall = 0;
+  let syncAttempts = 0;
   let releaseSync: (() => void) | null = null;
   const syncQueue = options.syncResponses ?? [
     {
@@ -230,6 +233,13 @@ function mockSnapshotApi(options: MockOptions = {}) {
     if (url === "/api/spotify/snapshot/sync" && init?.method === "POST") {
       const body = init.body ? (JSON.parse(String(init.body)) as { cursor?: string | null }) : {};
       syncBodies.push(body);
+      syncAttempts++;
+      if (options.syncHttpFailures && syncAttempts <= options.syncHttpFailures) {
+        return new Response("<html><body>524: A timeout occurred</body></html>", {
+          status: 524,
+          headers: { "content-type": "text/html" },
+        });
+      }
       const response = syncQueue[Math.min(syncCall, syncQueue.length - 1)];
       syncCall++;
       if (options.deferSyncCall === syncCall) {
@@ -244,6 +254,7 @@ function mockSnapshotApi(options: MockOptions = {}) {
     calls,
     syncBodies,
     getSummaryCalls: () => summaryCalls,
+    getSyncAttempts: () => syncAttempts,
     releaseSync: () => releaseSync?.(),
   };
 }
@@ -499,5 +510,190 @@ describe("LibraryPage — snapshot reader", () => {
       ).not.toBeDisabled()
     );
     expect(api.syncBodies[1]).toEqual({ cursor: "continue" });
+  });
+
+  it("shows the summary-phase progress label (Reading your library…) while the summary runs", async () => {
+    const api = mockSnapshotApi({
+      deferSyncCall: 2,
+      syncResponses: [
+        {
+          done: false,
+          phase: "summary",
+          albumDone: 0,
+          albumTotal: 0,
+          playlistDone: 0,
+          playlistTotal: 0,
+          label: "Reading your library (liked 900/1761)…",
+        },
+        {
+          done: false,
+          phase: "summary",
+          albumDone: 0,
+          albumTotal: 616,
+          playlistDone: 0,
+          playlistTotal: 151,
+          label: "Reading your library (saved albums 200/616)…",
+        },
+        {
+          done: true,
+          phase: "finalize",
+          albumDone: 616,
+          albumTotal: 616,
+          playlistDone: 151,
+          playlistTotal: 151,
+          syncedAt: "2024-05-02T14:00:00.000Z",
+        },
+      ],
+    });
+    render(<LibraryPage />);
+    await screen.findByText("2 liked");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Sync Spotify library" })
+    );
+    expect(
+      await screen.findByText("Reading your library (liked 900/1761)…")
+    ).toBeInTheDocument();
+
+    api.releaseSync();
+    await waitFor(() => expect(api.getSummaryCalls()).toBe(2));
+  });
+
+  it("falls back to 'Reading your library…' for a summary chunk without a label", async () => {
+    const api = mockSnapshotApi({
+      deferSyncCall: 2,
+      syncResponses: [
+        {
+          done: false,
+          phase: "summary",
+          albumDone: 0,
+          albumTotal: 0,
+          playlistDone: 0,
+          playlistTotal: 0,
+        },
+        {
+          done: false,
+          phase: "summary",
+          albumDone: 0,
+          albumTotal: 1,
+          playlistDone: 0,
+          playlistTotal: 2,
+        },
+        {
+          done: true,
+          phase: "finalize",
+          albumDone: 1,
+          albumTotal: 1,
+          playlistDone: 2,
+          playlistTotal: 2,
+          syncedAt: "2024-05-02T14:00:00.000Z",
+        },
+      ],
+    });
+    render(<LibraryPage />);
+    await screen.findByText("2 liked");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Sync Spotify library" })
+    );
+    expect(
+      await screen.findByText("Reading your library…")
+    ).toBeInTheDocument();
+    api.releaseSync();
+    await waitFor(() => expect(api.getSummaryCalls()).toBe(2));
+  });
+
+  it("keeps looping when a chunk 524s once and succeeds on retry", async () => {
+    vi.useFakeTimers();
+    try {
+      const api = mockSnapshotApi({
+        syncHttpFailures: 1,
+        syncResponses: [
+          {
+            done: true,
+            phase: "finalize",
+            albumDone: 1,
+            albumTotal: 1,
+            playlistDone: 2,
+            playlistTotal: 2,
+            syncedAt: "2024-05-02T15:00:00.000Z",
+          },
+        ],
+      });
+      render(<LibraryPage />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("2 liked")).toBeInTheDocument();
+      const summaryBefore = api.getSummaryCalls();
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "Sync Spotify library" })
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(api.getSyncAttempts()).toBe(1);
+
+      // Retry after the 2 s backoff succeeds → summary reloads, button re-enabled.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(api.getSyncAttempts()).toBe(2);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(api.getSummaryCalls()).toBe(summaryBefore + 1);
+      expect(
+        screen.getByRole("button", { name: "Sync Spotify library" })
+      ).not.toBeDisabled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("retries a failing chunk 3 times (2 s backoff) before showing Sync failed", async () => {
+    vi.useFakeTimers();
+    try {
+      const api = mockSnapshotApi({ syncHttpFailures: 99 });
+      render(<LibraryPage />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("2 liked")).toBeInTheDocument();
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "Sync Spotify library" })
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(api.getSyncAttempts()).toBe(1);
+
+      // Still waiting inside the 2 s backoff.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500);
+      });
+      expect(api.getSyncAttempts()).toBe(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+      });
+      expect(api.getSyncAttempts()).toBe(2);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(api.getSyncAttempts()).toBe(3);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("Sync failed (524)")).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "Sync Spotify library" })
+      ).not.toBeDisabled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

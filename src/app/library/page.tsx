@@ -45,6 +45,14 @@ type Status = "loading" | "ready" | "empty" | "expired" | "error";
 const PAGE_CHUNK = 200;
 const TRACKS_PAGE_LIMIT = 2000;
 const TRACKS_PAGE_CONCURRENCY = 4;
+/** POST /api/spotify/snapshot/sync attempts per chunk before giving up. */
+const SYNC_MAX_ATTEMPTS = 3;
+/** Backoff between retries of a failed sync chunk (e.g. a Cloudflare 524). */
+const SYNC_RETRY_DELAY_MS = 2000;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 const TABS: Array<{ id: Tab; label: string }> = [
   { id: "everything", label: "Everything" },
@@ -88,11 +96,10 @@ function formatSyncedAt(iso: string | null): string {
 
 function syncProgressLabel(progress: SyncProgress | null): string {
   if (!progress) return "Starting sync…";
+  if (progress.label) return progress.label;
   switch (progress.phase) {
     case "summary":
-      return progress.albumTotal > 0
-        ? `Syncing albums 0/${progress.albumTotal}…`
-        : "Reading your library…";
+      return "Reading your library…";
     case "albums":
       if (progress.albumDone >= progress.albumTotal && progress.playlistTotal > 0) {
         return `Syncing playlists ${progress.playlistDone}/${progress.playlistTotal}…`;
@@ -156,31 +163,71 @@ export default function LibraryPage() {
     try {
       let cursor: string | null = null;
       for (;;) {
-        const res = await fetch("/api/spotify/snapshot/sync", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ cursor }),
-        });
-        if (res.status === 401) {
-          setStatus("expired");
+        let progress: SyncProgress | null = null;
+        let failure: string | null = null;
+
+        // Retry the same chunk a couple of times (2 s backoff) before giving
+        // up — a transient Cloudflare 524 or network blip should not abort a
+        // long resumable sync.
+        for (let attempt = 1; attempt <= SYNC_MAX_ATTEMPTS; attempt++) {
+          let res: Response;
+          try {
+            res = await fetch("/api/spotify/snapshot/sync", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ cursor }),
+            });
+          } catch {
+            failure = "Could not reach the server while syncing.";
+            if (attempt < SYNC_MAX_ATTEMPTS) {
+              await sleep(SYNC_RETRY_DELAY_MS);
+              continue;
+            }
+            break;
+          }
+
+          if (res.status === 401) {
+            setStatus("expired");
+            return;
+          }
+
+          if (!res.ok) {
+            const body = (await res.json().catch(() => null)) as {
+              error?: string;
+            } | null;
+            failure = body?.error ?? `Sync failed (${res.status})`;
+            if (attempt < SYNC_MAX_ATTEMPTS) {
+              await sleep(SYNC_RETRY_DELAY_MS);
+              continue;
+            }
+            break;
+          }
+
+          try {
+            progress = (await res.json()) as SyncProgress;
+            failure = null;
+            break;
+          } catch {
+            failure = "Could not read the sync response.";
+            if (attempt < SYNC_MAX_ATTEMPTS) {
+              await sleep(SYNC_RETRY_DELAY_MS);
+              continue;
+            }
+            break;
+          }
+        }
+
+        if (!progress) {
+          setSyncError(failure ?? "Sync failed");
           return;
         }
-        if (!res.ok) {
-          const body = (await res.json().catch(() => null)) as {
-            error?: string;
-          } | null;
-          setSyncError(body?.error ?? `Sync failed (${res.status})`);
-          return;
-        }
-        const progress = (await res.json()) as SyncProgress;
+
         setSyncProgress(progress);
         if (progress.done) break;
         cursor = "continue";
       }
       // Fresh snapshot written — reload summary + tracks.
       setReloadTick((n) => n + 1);
-    } catch {
-      setSyncError("Could not reach the server while syncing.");
     } finally {
       setSyncing(false);
     }

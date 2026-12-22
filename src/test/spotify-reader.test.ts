@@ -6,7 +6,7 @@
  * album-track pagination and the "everything" summary.
  */
 
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import {
   mapSpotifyTrack,
   mapLikedItem,
@@ -26,6 +26,7 @@ import {
   SpotifyApiError,
   fetchAllLikedTracks,
   fetchAllSavedAlbums,
+  fetchAllPlaylists,
   fetchAllFollowedArtists,
   fetchRecentlyPlayed,
   fetchAlbumTracks,
@@ -358,59 +359,135 @@ describe("spotifyGetJson", () => {
 // ──────────────────────────────────────────────────────────────────────────────
 
 describe("spotify-reader list fetchers", () => {
-  it("follows `next` to the last page for liked tracks", async () => {
+  it("fetches liked pages with parallel offset requests, preserving order", async () => {
+    const total = 120; // 3 pages of 50
+    const started: string[] = [];
+    const gates: Array<() => void> = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    mockFetch(async (url) => {
+      const offset = Number(new URL(url).searchParams.get("offset") ?? "0");
+      started.push(`offset=${offset}`);
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      if (offset > 0) {
+        // Hold pages 2/3 until both have been requested → proves parallelism.
+        await new Promise<void>((resolve) => gates.push(resolve));
+      }
+      inFlight--;
+      const items: unknown[] = [];
+      for (let i = offset; i < Math.min(total, offset + 50); i++) {
+        items.push({ added_at: "x", track: trackObj(`t${i}`) });
+      }
+      return json({
+        items,
+        total,
+        next:
+          offset + 50 < total
+            ? `https://api.spotify.com/v1/me/tracks?limit=50&offset=${offset + 50}`
+            : null,
+      });
+    });
+
+    const pending = fetchAllLikedTracks(makeSession());
+    await vi.waitFor(() => expect(gates).toHaveLength(2));
+    // Page 1 first (learns `total`), then the remaining offsets together.
+    expect(started).toEqual(["offset=0", "offset=50", "offset=100"]);
+    expect(maxInFlight).toBeGreaterThanOrEqual(2);
+    for (const release of gates) release();
+    const res = await pending;
+    expect(res.total).toBe(total);
+    expect(res.items.map((t) => t.id)).toEqual(
+      Array.from({ length: total }, (_, i) => `t${i}`)
+    );
+  });
+
+  it("throws instead of returning a short list when a middle page fails", async () => {
+    mockFetch((url) => {
+      const offset = Number(new URL(url).searchParams.get("offset") ?? "0");
+      if (offset === 100) return json({ error: "boom" }, 500);
+      const items: unknown[] = [];
+      for (let i = offset; i < Math.min(120, offset + 50); i++) {
+        items.push({ added_at: "x", track: trackObj(`t${i}`) });
+      }
+      return json({ items, total: 120, next: null });
+    });
+    await expect(fetchAllLikedTracks(makeSession())).rejects.toMatchObject({
+      status: 500,
+    });
+  });
+
+  it("retries a 429 page with Retry-After before continuing", async () => {
+    let failedOnce = false;
+    mockFetch((url) => {
+      const offset = Number(new URL(url).searchParams.get("offset") ?? "0");
+      if (offset === 50 && !failedOnce) {
+        failedOnce = true;
+        return json({ error: "rate limited" }, 429, { "retry-after": "0.05" });
+      }
+      const items: unknown[] = [];
+      for (let i = offset; i < Math.min(100, offset + 50); i++) {
+        items.push({ added_at: "x", track: trackObj(`t${i}`) });
+      }
+      return json({ items, total: 100, next: null });
+    });
+    const res = await fetchAllLikedTracks(makeSession());
+    expect(failedOnce).toBe(true);
+    expect(res.items).toHaveLength(100);
+    expect(res.items[0].id).toBe("t0");
+    expect(res.items[99].id).toBe("t99");
+  });
+
+  it("fetches saved albums with parallel offset pages", async () => {
+    const total = 60; // 50 + 10
     const requested: string[] = [];
     mockFetch((url) => {
       requested.push(url);
-      if (url.includes("offset=0")) {
-        return json({
-          items: [
-            { added_at: "x", track: trackObj("t1") },
-            { added_at: "x", track: trackObj("t2") },
-          ],
-          total: 3,
-          next: "https://api.spotify.com/v1/me/tracks?limit=50&offset=50",
+      const offset = Number(new URL(url).searchParams.get("offset") ?? "0");
+      const items: unknown[] = [];
+      for (let i = offset; i < Math.min(total, offset + 50); i++) {
+        items.push({
+          added_at: "x",
+          album: { id: `a${i}`, name: `A${i}`, images: [], artists: [] },
         });
       }
-      return json({
-        items: [{ added_at: "x", track: trackObj("t3") }],
-        total: 3,
-        next: null,
-      });
-    });
-    const res = await fetchAllLikedTracks(makeSession());
-    expect(requested).toHaveLength(2);
-    expect(res.items.map((t) => t.id)).toEqual(["t1", "t2", "t3"]);
-    expect(res.total).toBe(3);
-  });
-
-  it("follows `next` for saved albums", async () => {
-    mockFetch((url) => {
-      if (url.includes("offset=0")) {
-        return json({
-          items: [
-            {
-              added_at: "x",
-              album: { id: "a1", name: "A1", images: [], artists: [] },
-            },
-          ],
-          total: 2,
-          next: "https://api.spotify.com/v1/me/albums?limit=50&offset=50",
-        });
-      }
-      return json({
-        items: [
-          {
-            added_at: "y",
-            album: { id: "a2", name: "A2", images: [], artists: [] },
-          },
-        ],
-        total: 2,
-        next: null,
-      });
+      return json({ items, total, next: null });
     });
     const res = await fetchAllSavedAlbums(makeSession());
-    expect(res.items.map((a) => a.id)).toEqual(["a1", "a2"]);
+    expect(res.total).toBe(total);
+    expect(res.items.map((a) => a.id)).toEqual(
+      Array.from({ length: total }, (_, i) => `a${i}`)
+    );
+    expect(
+      requested
+        .map((u) => new URL(u).searchParams.get("offset"))
+        .sort()
+    ).toEqual(["0", "50"]);
+  });
+
+  it("fetches playlists with parallel offset pages (4 pages)", async () => {
+    const total = 151; // 50 + 50 + 50 + 1
+    const offsets: string[] = [];
+    mockFetch((url) => {
+      const offset = Number(new URL(url).searchParams.get("offset") ?? "0");
+      offsets.push(String(offset));
+      const items: unknown[] = [];
+      for (let i = offset; i < Math.min(total, offset + 50); i++) {
+        items.push({ id: `p${i}`, name: `P${i}`, tracks: { total: 1 } });
+      }
+      return json({ items, total, next: null });
+    });
+    const res = await fetchAllPlaylists(makeSession());
+    expect(res.total).toBe(total);
+    expect(res.items).toHaveLength(total);
+    expect(res.items[0].id).toBe("p0");
+    expect(res.items[150].id).toBe("p150");
+    expect(offsets.sort((a, b) => Number(a) - Number(b))).toEqual([
+      "0",
+      "50",
+      "100",
+      "150",
+    ]);
   });
 
   it("follows `next` for followed artists (nested under artists)", async () => {

@@ -16,6 +16,7 @@ import {
   leanTrack,
   normalizeSnapshotData,
   normalizeSyncState,
+  normalizeSummaryProgress,
   paginateSnapshotTracks,
   parseIdsParam,
   parseOffsetLimit,
@@ -23,6 +24,7 @@ import {
   pickPlaylistTracks,
   runSnapshotSyncChunk,
   SNAPSHOT_TRACKS_MAX_LIMIT,
+  SYNC_CHUNK_BUDGET_MS,
   emptySnapshotData,
   type ReaderSnapshotData,
   type SnapshotRow,
@@ -716,5 +718,546 @@ describe("runSnapshotSyncChunk — resumable snapshot sync", () => {
     expect(
       pickAlbumTracks(row.data, ["a1", "a2"]).missing
     ).toEqual(["a2"]);
+  });
+
+  it("stops an album chunk at the 45 s wall-clock deadline (done:false, no error) and resumes", async () => {
+    const hits = mockSpotifyApi();
+    const fake = makeFakeStore();
+    const session = makeSession();
+
+    // Call 1: summary finishes within budget.
+    const r1 = await runSnapshotSyncChunk({
+      userId: "u1",
+      session,
+      store: fake.store,
+      albumBatch: 3,
+      playlistBatch: 2,
+      concurrency: 1,
+      now: () => Date.parse("2024-05-02T10:00:00Z"),
+    });
+    expect(r1).toMatchObject({ done: false, phase: "summary", albumTotal: 3 });
+
+    // Call 2: the clock advances 30 s per album fetch. After two albums the
+    // default 45 s budget is spent: workers stop picking new ids, the chunk
+    // persists progress and returns done:false (not an error).
+    const baseFetch = globalThis.fetch;
+    let clock = Date.parse("2024-05-02T10:00:00Z");
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : (input as Request).url;
+      if (/\/albums\/[^/]+\/tracks/.test(url)) clock += 30_000;
+      return baseFetch(input as Request, init);
+    }) as typeof fetch;
+
+    const r2 = await runSnapshotSyncChunk({
+      userId: "u1",
+      session,
+      store: fake.store,
+      cursor: "continue",
+      albumBatch: 3,
+      playlistBatch: 2,
+      concurrency: 1,
+      now: () => clock,
+    });
+    expect(r2.done).toBe(false);
+    expect(r2.phase).toBe("albums");
+    expect(r2.albumDone).toBe(2);
+    expect(r2.albumTotal).toBe(3);
+    expect(r2.playlistDone).toBe(0);
+    expect(r2.label).toBe("Fetching album tracks 2/3…");
+
+    const row2 = fake.getRow();
+    expect(row2.syncState).toMatchObject({
+      inProgress: true,
+      pendingAlbums: ["a3"],
+      pendingPlaylists: ["p1", "p2"],
+      albumDone: 2,
+    });
+    expect(Object.keys(row2.data?.albumTracks ?? {}).sort()).toEqual([
+      "a1",
+      "a2",
+    ]);
+    expect(row2.data?.syncedAt).toBeNull();
+    // Deadline reached before the playlist pool started → no playlist calls.
+    expect(hits.filter((u) => u.includes("/playlists/"))).toHaveLength(0);
+
+    // Call 3 (fresh 45 s budget): resumes and finishes the rest.
+    const r3 = await runSnapshotSyncChunk({
+      userId: "u1",
+      session,
+      store: fake.store,
+      cursor: "continue",
+      albumBatch: 3,
+      playlistBatch: 2,
+      concurrency: 2,
+      now: () => Date.parse("2024-05-02T11:00:00Z"),
+    });
+    expect(r3).toMatchObject({
+      done: true,
+      phase: "finalize",
+      albumDone: 3,
+      albumTotal: 3,
+      playlistDone: 2,
+      playlistTotal: 2,
+    });
+    expect(Object.keys(fake.getRow().data?.albumTracks ?? {}).sort()).toEqual([
+      "a1",
+      "a2",
+      "a3",
+    ]);
+  });
+
+  it("returns done:false immediately when the budget is already spent", async () => {
+    mockSpotifyApi();
+    const fake = makeFakeStore();
+    const r = await runSnapshotSyncChunk({
+      userId: "u1",
+      session: makeSession(),
+      store: fake.store,
+      budgetMs: 0,
+      now: () => 1000,
+    });
+    expect(r.done).toBe(false);
+    expect(r.phase).toBe("summary");
+    expect(r.label).toBe("Reading your library (liked songs)…");
+    expect(fake.getRow().syncState?.summary).toMatchObject({
+      section: "liked",
+      likedOffset: 0,
+    });
+    expect(fake.getRow().data?.liked).toEqual([]);
+  });
+
+  it("runs out of time mid-summary and resumes from the persisted cursor", async () => {
+    const hits: string[] = [];
+    const totalLiked = 400; // 8 pages of 50
+    const baseFetch = (async (input: unknown) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : (input as Request).url;
+      hits.push(url);
+      if (url.includes("/me/tracks")) {
+        const offset = Number(new URL(url).searchParams.get("offset") ?? "0");
+        const items: unknown[] = [];
+        for (let i = offset; i < Math.min(totalLiked, offset + 50); i++) {
+          items.push({ added_at: "x", track: spotifyTrackObj(`l${i}`, "a1") });
+        }
+        return json({ items, total: totalLiked, next: null });
+      }
+      if (url.includes("/me/albums")) {
+        return json({
+          items: [
+            {
+              added_at: "x",
+              album: {
+                id: "a1",
+                name: "Album a1",
+                artists: [{ name: "Artist" }],
+                images: [],
+                total_tracks: 1,
+              },
+            },
+          ],
+          total: 1,
+          next: null,
+        });
+      }
+      if (url.includes("/me/playlists")) {
+        return json({
+          items: [{ id: "p1", name: "Playlist p1", tracks: { total: 1 } }],
+          total: 1,
+          next: null,
+        });
+      }
+      if (url.includes("/me/following")) {
+        return json({
+          artists: {
+            items: [{ id: "ar1", name: "Artist One" }],
+            total: 1,
+            next: null,
+          },
+        });
+      }
+      if (url.includes("/me/player/recently-played")) {
+        return json({
+          items: [
+            { played_at: "2024-05-01T10:00:00Z", track: spotifyTrackObj("r1") },
+          ],
+        });
+      }
+      if (/\/albums\/[^/]+\/tracks/.test(url)) {
+        return json({
+          items: [spotifyTrackObj("at1", "a1")],
+          total: 1,
+          next: null,
+        });
+      }
+      if (/\/playlists\/[^/]+\/items/.test(url)) {
+        return json({
+          items: [{ item: spotifyTrackObj("at1", "a1") }],
+          total: 1,
+          next: null,
+        });
+      }
+      return json({}, 404);
+    }) as typeof fetch;
+
+    const fake = makeFakeStore();
+    const session = makeSession();
+
+    // Call 1: each request advances the clock 10 s; budget 45 s, 2 pages per
+    // batch → three liked batches complete, then the deadline stops the chunk.
+    let clock = 0;
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      clock += 10_000;
+      return baseFetch(input as Request, init);
+    }) as typeof fetch;
+
+    const r1 = await runSnapshotSyncChunk({
+      userId: "u1",
+      session,
+      store: fake.store,
+      budgetMs: 45_000,
+      summaryBatchPages: 2,
+      concurrency: 2,
+      now: () => clock,
+    });
+    expect(r1.done).toBe(false);
+    expect(r1.phase).toBe("summary");
+    expect(r1.label).toBe("Reading your library (liked 300/400)…");
+
+    const row1 = fake.getRow();
+    expect(row1.data?.liked).toHaveLength(300);
+    expect(row1.data?.liked[0].id).toBe("l0");
+    expect(row1.data?.liked[299].id).toBe("l299");
+    expect(row1.data?.albums).toEqual([]);
+    expect(row1.data?.syncedAt).toBeNull();
+    expect(row1.syncedAt).toBeNull();
+    expect(row1.syncState).toMatchObject({
+      inProgress: true,
+      summary: {
+        section: "liked",
+        likedOffset: 300,
+        totals: { liked: 400 },
+      },
+    });
+    expect(hits.some((u) => u.includes("/me/albums"))).toBe(false);
+    // Only the 6 pages of the three completed batches were requested.
+    expect(hits.filter((u) => u.includes("/me/tracks"))).toHaveLength(6);
+
+    // Call 2: fresh budget, resumes at offset 300 → finishes liked (400 total,
+    // in order) and reads the remaining sections, building pending lists.
+    clock = 0;
+    hits.length = 0;
+    globalThis.fetch = baseFetch;
+    const r2 = await runSnapshotSyncChunk({
+      userId: "u1",
+      session,
+      store: fake.store,
+      cursor: "continue",
+      budgetMs: 45_000,
+      summaryBatchPages: 2,
+      concurrency: 2,
+      now: () => clock,
+    });
+    expect(r2.done).toBe(false);
+    expect(r2.phase).toBe("summary");
+    expect(r2.albumTotal).toBe(1);
+    expect(r2.playlistTotal).toBe(1);
+    const likedOffsets = hits
+      .filter((u) => u.includes("/me/tracks"))
+      .map((u) => new URL(u).searchParams.get("offset"));
+    expect(likedOffsets.sort()).toEqual(["300", "350"]);
+
+    const row2 = fake.getRow();
+    expect(row2.data?.liked).toHaveLength(400);
+    expect(row2.data?.liked[0].id).toBe("l0");
+    expect(row2.data?.liked[399].id).toBe("l399");
+    expect(row2.data?.counts).toEqual({
+      liked: 400,
+      albums: 1,
+      playlists: 1,
+      artists: 1,
+      recent: 1,
+    });
+    expect(row2.syncState?.summary).toBeUndefined();
+    expect(row2.syncState).toMatchObject({
+      inProgress: true,
+      pendingAlbums: ["a1"],
+      pendingPlaylists: ["p1"],
+      albumTotal: 1,
+      playlistTotal: 1,
+    });
+
+    // Call 3: albums + playlists → finalize.
+    const r3 = await runSnapshotSyncChunk({
+      userId: "u1",
+      session,
+      store: fake.store,
+      cursor: "continue",
+      concurrency: 2,
+      now: () => Date.parse("2024-05-02T12:00:00Z"),
+    });
+    expect(r3).toMatchObject({
+      done: true,
+      phase: "finalize",
+      syncedAt: "2024-05-02T12:00:00.000Z",
+    });
+  });
+
+  it("throws instead of silently truncating when a summary page fails", async () => {
+    const baseFetch = (async (input: unknown) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : (input as Request).url;
+      if (url.includes("/me/tracks")) {
+        const offset = Number(new URL(url).searchParams.get("offset") ?? "0");
+        if (offset === 50) return json({ error: "boom" }, 500);
+        const items: unknown[] = [];
+        for (let i = offset; i < Math.min(120, offset + 50); i++) {
+          items.push({ added_at: "x", track: spotifyTrackObj(`l${i}`, "a1") });
+        }
+        return json({ items, total: 120, next: null });
+      }
+      return json({ items: [], total: 0, next: null });
+    }) as typeof fetch;
+    globalThis.fetch = baseFetch;
+
+    const fake = makeFakeStore();
+    await expect(
+      runSnapshotSyncChunk({
+        userId: "u1",
+        session: makeSession(),
+        store: fake.store,
+        now: () => 0,
+      })
+    ).rejects.toMatchObject({ status: 500 });
+    // Nothing truncated was persisted.
+    expect(fake.getRow().data).toBeNull();
+    expect(fake.getSaves()).toBe(0);
+
+    // Retrying with a working API completes the full 120 liked songs (in order).
+    globalThis.fetch = (async (input: unknown) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : (input as Request).url;
+      if (url.includes("/me/tracks")) {
+        const offset = Number(new URL(url).searchParams.get("offset") ?? "0");
+        const items: unknown[] = [];
+        for (let i = offset; i < Math.min(120, offset + 50); i++) {
+          items.push({ added_at: "x", track: spotifyTrackObj(`l${i}`, "a1") });
+        }
+        return json({ items, total: 120, next: null });
+      }
+      return json({ items: [], total: 0, next: null });
+    }) as typeof fetch;
+    const r = await runSnapshotSyncChunk({
+      userId: "u1",
+      session: makeSession(),
+      store: fake.store,
+      now: () => 0,
+    });
+    expect(r.done).toBe(true);
+    const liked = fake.getRow().data?.liked ?? [];
+    expect(liked).toHaveLength(120);
+    expect(liked[0].id).toBe("l0");
+    expect(liked[119].id).toBe("l119");
+  });
+
+  it("normalizes the persisted summary cursor safely", () => {
+    expect(SYNC_CHUNK_BUDGET_MS).toBe(45_000);
+    expect(normalizeSummaryProgress(null)).toBeNull();
+    const state = normalizeSyncState({
+      inProgress: true,
+      pendingAlbums: [],
+      pendingPlaylists: [],
+      summary: {
+        section: "albums",
+        likedOffset: 300,
+        albumsOffset: 50,
+        totals: { liked: 400, albums: 60 },
+      },
+    });
+    expect(state?.summary).toMatchObject({
+      section: "albums",
+      likedOffset: 300,
+      albumsOffset: 50,
+      playlistsOffset: 0,
+      artistsAfter: null,
+      recentDone: false,
+      totals: { liked: 400, albums: 60, playlists: 0, artists: 0, recent: 0 },
+    });
+    // Garbage values degrade to a fresh summary cursor, not a crash.
+    expect(
+      normalizeSummaryProgress({ section: "bogus", likedOffset: -5 })
+    ).toMatchObject({ section: "liked", likedOffset: 0 });
+  });
+
+  it("completes a full-size library (1761 liked / 616 albums / 151 playlists / 233 artists) in <50 s chunks", async () => {
+    const totalLiked = 1761;
+    const totalAlbums = 616;
+    const totalPlaylists = 151;
+    const totalArtists = 233;
+    const totalRecent = 50;
+
+    let clock = 0;
+    // Simulated Spotify: 600 ms of wall clock per HTTP request. The clock only
+    // advances, so each chunk's measured duration is a conservative bound.
+    globalThis.fetch = (async (input: unknown) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : (input as Request).url;
+      clock += 600;
+      const parsed = new URL(url);
+
+      if (parsed.pathname === "/v1/me/tracks") {
+        const offset = Number(parsed.searchParams.get("offset") ?? "0");
+        const items: unknown[] = [];
+        for (let i = offset; i < Math.min(totalLiked, offset + 50); i++) {
+          items.push({
+            added_at: "x",
+            track: spotifyTrackObj(`l${i}`, "alb-liked"),
+          });
+        }
+        return json({ items, total: totalLiked, next: null });
+      }
+      if (parsed.pathname === "/v1/me/albums") {
+        const offset = Number(parsed.searchParams.get("offset") ?? "0");
+        const items: unknown[] = [];
+        for (let i = offset; i < Math.min(totalAlbums, offset + 50); i++) {
+          items.push({
+            added_at: "x",
+            album: {
+              id: `a${i}`,
+              name: `Album ${i}`,
+              artists: [{ name: "Artist" }],
+              images: [],
+              total_tracks: 1,
+            },
+          });
+        }
+        return json({ items, total: totalAlbums, next: null });
+      }
+      if (parsed.pathname === "/v1/me/playlists") {
+        const offset = Number(parsed.searchParams.get("offset") ?? "0");
+        const items: unknown[] = [];
+        for (let i = offset; i < Math.min(totalPlaylists, offset + 50); i++) {
+          items.push({ id: `p${i}`, name: `Playlist ${i}`, tracks: { total: 1 } });
+        }
+        return json({ items, total: totalPlaylists, next: null });
+      }
+      if (parsed.pathname === "/v1/me/following") {
+        const after = parsed.searchParams.get("after");
+        const start = after ? Number(after.replace("ar", "")) + 1 : 0;
+        const items: unknown[] = [];
+        const end = Math.min(totalArtists, start + 50);
+        for (let i = start; i < end; i++) {
+          items.push({ id: `ar${i}`, name: `Artist ${i}` });
+        }
+        return json({
+          artists: {
+            items,
+            total: totalArtists,
+            next:
+              end < totalArtists
+                ? `https://api.spotify.com/v1/me/following?type=artist&limit=50&after=ar${end - 1}`
+                : null,
+          },
+        });
+      }
+      if (parsed.pathname === "/v1/me/player/recently-played") {
+        const items: unknown[] = [];
+        for (let i = 0; i < totalRecent; i++) {
+          items.push({
+            played_at: "2024-05-01T10:00:00Z",
+            track: spotifyTrackObj(`rec${i}`),
+          });
+        }
+        return json({ items });
+      }
+      const albumMatch = parsed.pathname.match(/^\/v1\/albums\/([^/]+)\/tracks$/);
+      if (albumMatch) {
+        return json({
+          items: [spotifyTrackObj(`at-${albumMatch[1]}`, albumMatch[1])],
+          total: 1,
+          next: null,
+        });
+      }
+      const playlistMatch = parsed.pathname.match(
+        /^\/v1\/playlists\/([^/]+)\/items$/
+      );
+      if (playlistMatch) {
+        return json({
+          items: [{ item: spotifyTrackObj(`pt-${playlistMatch[1]}`, "alb-x") }],
+          total: 1,
+          next: null,
+        });
+      }
+      if (parsed.pathname.startsWith("/v1/playlists/")) {
+        return json({ error: "forbidden" }, 403);
+      }
+      return json({}, 404);
+    }) as typeof fetch;
+
+    const fake = makeFakeStore();
+    const session = makeSession();
+    let cursor: string | null = null;
+    const durations: number[] = [];
+    let calls = 0;
+
+    for (;;) {
+      const startedAt = clock;
+      const r = await runSnapshotSyncChunk({
+        userId: "u1",
+        session,
+        store: fake.store,
+        cursor,
+        concurrency: 6,
+        now: () => clock,
+      });
+      durations.push(clock - startedAt);
+      calls++;
+      if (r.done) break;
+      cursor = "continue";
+      if (calls > 40) throw new Error("sync loop did not converge");
+    }
+
+    // Every chunk returns well under Cloudflare's 100 s 524 (target < 50 s).
+    expect(Math.max(...durations)).toBeLessThan(50_000);
+    expect(calls).toBeGreaterThan(1);
+
+    const row = fake.getRow();
+    const summary = buildSnapshotSummary(row.data, row.syncedAt, row.syncState);
+    expect(summary.hasSnapshot).toBe(true);
+    expect(summary.counts).toEqual({
+      liked: 1761,
+      albums: 616,
+      playlists: 151,
+      artists: 233,
+      recent: 50,
+    });
+    expect(Object.keys(summary.albumTrackCounts)).toHaveLength(616);
+    expect(Object.values(summary.albumTrackCounts).every((n) => n === 1)).toBe(
+      true
+    );
+    expect(Object.keys(summary.playlistTrackCounts)).toHaveLength(151);
+    // 1761 liked + 616 album tracks + 151 playlist tracks, all unique ids.
+    expect(summary.trackTotal).toBe(1761 + 616 + 151);
+    expect(summary.syncInProgress).toBe(false);
   });
 });
