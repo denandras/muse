@@ -1,11 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   ChevronDown,
   ChevronRight,
-  Clock,
   Disc3,
   ExternalLink,
   ListMusic,
@@ -16,39 +15,36 @@ import {
   Users,
   X,
 } from "lucide-react";
-import {
-  dedupeTracks,
-  spotifyOpenUrl,
-  type ReaderAlbum,
-  type ReaderArtist,
-  type ReaderEverythingResponse,
-  type ReaderPlayedTrack,
-  type ReaderPlaylist,
-  type ReaderTrack,
-} from "@/lib/spotify-reader";
+import { spotifyOpenUrl, type ReaderTrack } from "@/lib/spotify-reader";
+import type {
+  SnapshotSummary,
+  SnapshotTracksPage,
+  SyncProgress,
+} from "@/lib/spotify-snapshot";
 
 /**
- * /library — the Spotify reader.
+ * /library — the Spotify reader, rendered from the persisted Supabase
+ * snapshot (public.reader_snapshots) instead of hydrating ~750 Spotify
+ * endpoints from the browser on every load.
  *
- * Lists everything in the owner's Spotify (liked songs, saved albums with
- * every track including deluxe/bonus, playlists with their tracks, followed
- * artists, recently played) with NO in-app playback: every row just opens
- * in Spotify (https://open.spotify.com/{type}/{id}).
+ * On mount: GET /api/spotify/snapshot/summary (small, fast). If a snapshot
+ * exists the reader paints immediately, the Everything list is loaded
+ * page-by-page from /api/spotify/snapshot/tracks, and Albums / Playlists
+ * fetch their track chunks lazily when a row is expanded.
  *
- * Data is read live from the Spotify Web API through /api/spotify/everything
- * (and its list / album-tracks / playlist-tracks routes), cached in-memory
- * server-side for 5 minutes, and filtered client-side by the search box.
+ * The Sync button runs POST /api/spotify/snapshot/sync in a loop (one bounded
+ * server-side chunk per call, resumable, persisted after every chunk) until
+ * the snapshot is complete, then reloads the summary + tracks.
+ *
+ * No in-app playback: every row opens in Spotify.
  */
 
 type Tab = "everything" | "albums" | "playlists" | "artists" | "recent";
-type Status = "loading" | "ready" | "expired" | "error";
-
-interface ListResponse<T> {
-  items: T[];
-  total: number;
-}
+type Status = "loading" | "ready" | "empty" | "expired" | "error";
 
 const PAGE_CHUNK = 200;
+const TRACKS_PAGE_LIMIT = 2000;
+const TRACKS_PAGE_CONCURRENCY = 4;
 
 const TABS: Array<{ id: Tab; label: string }> = [
   { id: "everything", label: "Everything" },
@@ -77,27 +73,36 @@ function formatPlayedAt(iso: string): string {
   });
 }
 
-/** Runs `worker` over `items` with a bounded concurrency pool. */
-async function runPool<T>(
-  items: T[],
-  concurrency: number,
-  isCancelled: () => boolean,
-  worker: (item: T) => Promise<void>
-): Promise<void> {
-  let next = 0;
-  const runners: Promise<void>[] = [];
-  for (let i = 0; i < Math.min(concurrency, items.length); i++) {
-    runners.push(
-      (async () => {
-        while (!isCancelled()) {
-          const idx = next++;
-          if (idx >= items.length) return;
-          await worker(items[idx]);
-        }
-      })()
-    );
+function formatSyncedAt(iso: string | null): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function syncProgressLabel(progress: SyncProgress | null): string {
+  if (!progress) return "Starting sync…";
+  switch (progress.phase) {
+    case "summary":
+      return progress.albumTotal > 0
+        ? `Syncing albums 0/${progress.albumTotal}…`
+        : "Reading your library…";
+    case "albums":
+      if (progress.albumDone >= progress.albumTotal && progress.playlistTotal > 0) {
+        return `Syncing playlists ${progress.playlistDone}/${progress.playlistTotal}…`;
+      }
+      return `Syncing albums ${progress.albumDone}/${progress.albumTotal}…`;
+    case "playlists":
+      return `Syncing playlists ${progress.playlistDone}/${progress.playlistTotal}…`;
+    case "finalize":
+      return "Finishing sync…";
   }
-  await Promise.all(runners);
 }
 
 export default function LibraryPage() {
@@ -105,18 +110,10 @@ export default function LibraryPage() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
 
-  const [counts, setCounts] = useState({
-    liked: 0,
-    albums: 0,
-    playlists: 0,
-    artists: 0,
-    recent: 0,
-  });
-  const [liked, setLiked] = useState<ReaderTrack[]>([]);
-  const [albums, setAlbums] = useState<ReaderAlbum[]>([]);
-  const [playlists, setPlaylists] = useState<ReaderPlaylist[]>([]);
-  const [artists, setArtists] = useState<ReaderArtist[]>([]);
-  const [recent, setRecent] = useState<ReaderPlayedTrack[]>([]);
+  const [summary, setSummary] = useState<SnapshotSummary | null>(null);
+  const [flatTracks, setFlatTracks] = useState<ReaderTrack[]>([]);
+  const [flatTotal, setFlatTotal] = useState(0);
+  const [tracksLoading, setTracksLoading] = useState(false);
 
   const [albumTracks, setAlbumTracks] = useState<Record<string, ReaderTrack[]>>(
     {}
@@ -125,15 +122,19 @@ export default function LibraryPage() {
     Record<string, ReaderTrack[]>
   >({});
   const [forbiddenPlaylists, setForbiddenPlaylists] = useState<
+    Record<string, true>
+  >({});
+  const [loadingAlbums, setLoadingAlbums] = useState<Record<string, boolean>>(
+    {}
+  );
+  const [loadingPlaylists, setLoadingPlaylists] = useState<
     Record<string, boolean>
   >({});
-  const [hydrate, setHydrate] = useState({
-    albumDone: 0,
-    albumTotal: 0,
-    playlistDone: 0,
-    playlistTotal: 0,
-    active: false,
-  });
+
+  const [syncing, setSyncing] = useState(false);
+  const [syncProgress, setSyncProgress] = useState<SyncProgress | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const autoSyncRef = useRef(false);
 
   const [tab, setTab] = useState<Tab>("everything");
   const [search, setSearch] = useState("");
@@ -147,264 +148,288 @@ export default function LibraryPage() {
 
   const reload = useCallback(() => setReloadTick((n) => n + 1), []);
 
-  useEffect(() => {
-    setVisibleCount(PAGE_CHUNK);
-  }, [tab, search]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    const { signal } = controller;
-    const isCancelled = () => signal.aborted;
-
-    // Buffers so hundreds of background track fetches don't re-render per item.
-    let pendingAlbumTracks: Record<string, ReaderTrack[]> = {};
-    let pendingPlaylistTracks: Record<string, ReaderTrack[]> = {};
-    let albumDone = 0;
-    let playlistDone = 0;
-    let flushTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const flushNow = () => {
-      if (isCancelled()) return;
-      if (Object.keys(pendingAlbumTracks).length > 0) {
-        const patch = pendingAlbumTracks;
-        pendingAlbumTracks = {};
-        setAlbumTracks((prev) => ({ ...prev, ...patch }));
-      }
-      if (Object.keys(pendingPlaylistTracks).length > 0) {
-        const patch = pendingPlaylistTracks;
-        pendingPlaylistTracks = {};
-        setPlaylistTracks((prev) => ({ ...prev, ...patch }));
-      }
-      setHydrate((prev) => ({
-        ...prev,
-        albumDone,
-        playlistDone,
-      }));
-    };
-
-    const scheduleFlush = () => {
-      if (flushTimer || isCancelled()) return;
-      flushTimer = setTimeout(() => {
-        flushTimer = null;
-        flushNow();
-      }, 150);
-    };
-
-    async function loadAll() {
-      setStatus("loading");
-      setErrorMessage(null);
-      setAlbumTracks({});
-      setPlaylistTracks({});
-      setForbiddenPlaylists({});
-      setHydrate({
-        albumDone: 0,
-        albumTotal: 0,
-        playlistDone: 0,
-        playlistTotal: 0,
-        active: false,
-      });
-
-      let data: ReaderEverythingResponse;
-      try {
-        const res = await fetch("/api/spotify/everything", {
-          cache: "no-store",
-          signal,
+  // ── Sync loop: POST one bounded chunk at a time until done ────────────────
+  const runSync = useCallback(async () => {
+    setSyncing(true);
+    setSyncError(null);
+    setSyncProgress(null);
+    try {
+      let cursor: string | null = null;
+      for (;;) {
+        const res = await fetch("/api/spotify/snapshot/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ cursor }),
         });
         if (res.status === 401) {
-          if (!isCancelled()) setStatus("expired");
+          setStatus("expired");
           return;
         }
         if (!res.ok) {
           const body = (await res.json().catch(() => null)) as {
             error?: string;
           } | null;
-          if (!isCancelled()) {
+          setSyncError(body?.error ?? `Sync failed (${res.status})`);
+          return;
+        }
+        const progress = (await res.json()) as SyncProgress;
+        setSyncProgress(progress);
+        if (progress.done) break;
+        cursor = "continue";
+      }
+      // Fresh snapshot written — reload summary + tracks.
+      setReloadTick((n) => n + 1);
+    } catch {
+      setSyncError("Could not reach the server while syncing.");
+    } finally {
+      setSyncing(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    setVisibleCount(PAGE_CHUNK);
+  }, [tab, search]);
+
+  // ── Initial load: snapshot summary + paginated flat tracks ────────────────
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const aborted = () => signal.aborted;
+
+    async function load() {
+      setStatus("loading");
+      setErrorMessage(null);
+      setFlatTracks([]);
+      setFlatTotal(0);
+      setAlbumTracks({});
+      setPlaylistTracks({});
+      setForbiddenPlaylists({});
+      setLoadingAlbums({});
+      setLoadingPlaylists({});
+
+      let snapshotSummary: SnapshotSummary;
+      try {
+        const res = await fetch("/api/spotify/snapshot/summary", {
+          cache: "no-store",
+          signal,
+        });
+        if (res.status === 401) {
+          if (!aborted()) setStatus("expired");
+          return;
+        }
+        if (!res.ok) {
+          const body = (await res.json().catch(() => null)) as {
+            error?: string;
+          } | null;
+          if (!aborted()) {
             setStatus("error");
             setErrorMessage(
-              body?.error ?? `Spotify API error ${res.status}`
+              body?.error ?? `Snapshot API error ${res.status}`
             );
           }
           return;
         }
-        data = (await res.json()) as ReaderEverythingResponse;
+        snapshotSummary = (await res.json()) as SnapshotSummary;
       } catch (err) {
-        if (isCancelled() || (err as Error)?.name === "AbortError") return;
+        if (aborted() || (err as Error)?.name === "AbortError") return;
         setStatus("error");
         setErrorMessage("Could not reach the server.");
         return;
       }
 
-      if (isCancelled()) return;
+      if (aborted()) return;
 
-      let likedItems = data.liked.items;
-      let albumItems = data.albums.items;
-      const playlistItems = data.playlists.items;
+      setSummary(snapshotSummary);
+      setForbiddenPlaylists(snapshotSummary.forbiddenPlaylists ?? {});
 
-      setCounts(data.counts);
-      setLiked(likedItems);
-      setAlbums(albumItems);
-      setPlaylists(playlistItems);
-      setArtists(data.artists.items);
-      setRecent(data.recent.items);
+      if (!snapshotSummary.hasSnapshot) {
+        setStatus("empty");
+        // Auto-start the sync loop once; the user only sees progress.
+        if (!autoSyncRef.current) {
+          autoSyncRef.current = true;
+          void runSync();
+        }
+        return;
+      }
+
       setStatus("ready");
+      setFlatTotal(snapshotSummary.trackTotal ?? 0);
+      setTracksLoading(true);
 
-      // Fetch the remaining liked / saved-album pages (each list route
-      // follows Spotify's `next` to the last page and caches per user).
-      if (data.liked.total > likedItems.length) {
-        try {
-          const r = await fetch("/api/spotify/everything/list?type=liked", {
-            cache: "no-store",
-            signal,
-          });
-          if (r.status === 401) {
-            if (!isCancelled()) setStatus("expired");
-            return;
-          }
-          if (r.ok) {
-            const body = (await r.json()) as ListResponse<ReaderTrack>;
-            likedItems = body.items;
-            if (!isCancelled()) setLiked(body.items);
-          }
-        } catch {
-          /* keep first page */
+      // Load the flat, de-duplicated Everything list page by page: page 0
+      // paints immediately, the remaining pages are fetched in small ordered
+      // batches (a handful of calls total).
+      try {
+        const fetchPage = async (
+          offset: number
+        ): Promise<SnapshotTracksPage | "expired" | null> => {
+          const res = await fetch(
+            `/api/spotify/snapshot/tracks?offset=${offset}&limit=${TRACKS_PAGE_LIMIT}`,
+            { cache: "no-store", signal }
+          );
+          if (res.status === 401) return "expired";
+          if (!res.ok) return null;
+          return (await res.json()) as SnapshotTracksPage;
+        };
+
+        const first = await fetchPage(0);
+        if (aborted()) return;
+        if (first === "expired") {
+          setStatus("expired");
+          return;
         }
-      }
-
-      if (data.albums.total > albumItems.length) {
-        try {
-          const r = await fetch("/api/spotify/everything/list?type=albums", {
-            cache: "no-store",
-            signal,
-          });
-          if (r.status === 401) {
-            if (!isCancelled()) setStatus("expired");
-            return;
-          }
-          if (r.ok) {
-            const body = (await r.json()) as ListResponse<ReaderAlbum>;
-            albumItems = body.items;
-            if (!isCancelled()) setAlbums(body.items);
-          }
-        } catch {
-          /* keep first page */
-        }
-      }
-
-      if (isCancelled()) return;
-
-      // Background hydration: every album's tracks (incl. bonus/deluxe) and
-      // every playlist's tracks. Everything is cached server-side 5 min.
-      const totalToHydrate = albumItems.length + playlistItems.length;
-      if (totalToHydrate === 0) return;
-      setHydrate({
-        albumDone: 0,
-        albumTotal: albumItems.length,
-        playlistDone: 0,
-        playlistTotal: playlistItems.length,
-        active: true,
-      });
-
-      let expired = false;
-
-      const hydrateAlbums = runPool(
-        albumItems,
-        4,
-        () => isCancelled() || expired,
-        async (album) => {
-          try {
-            const r = await fetch(
-              `/api/spotify/albums/${encodeURIComponent(album.id)}/tracks`,
-              { cache: "no-store", signal }
-            );
-            if (r.status === 401) {
-              expired = true;
-              if (!isCancelled()) setStatus("expired");
-              return;
+        if (first) {
+          setFlatTracks(first.items);
+          setFlatTotal(first.total);
+          if (first.hasMore && first.items.length > 0) {
+            const pageCount = Math.ceil(first.total / TRACKS_PAGE_LIMIT);
+            const offsets: number[] = [];
+            for (let p = 1; p < pageCount; p++) {
+              offsets.push(p * TRACKS_PAGE_LIMIT);
             }
-            if (r.ok) {
-              const body = (await r.json()) as { tracks: ReaderTrack[] };
-              const enriched = (body.tracks ?? []).map((t) => ({
-                ...t,
-                album: t.album || album.name,
-                album_id: t.album_id ?? album.id,
-                cover_url: t.cover_url ?? album.cover_url,
-              }));
-              if (!isCancelled()) {
-                pendingAlbumTracks[album.id] = enriched;
+            for (
+              let i = 0;
+              i < offsets.length;
+              i += TRACKS_PAGE_CONCURRENCY
+            ) {
+              const batch = offsets.slice(i, i + TRACKS_PAGE_CONCURRENCY);
+              const pages = await Promise.all(batch.map((o) => fetchPage(o)));
+              if (aborted()) return;
+              if (pages.some((pg) => pg === "expired")) {
+                setStatus("expired");
+                return;
               }
-            }
-          } catch {
-            /* one album failing shouldn't stop the rest */
-          } finally {
-            albumDone++;
-            scheduleFlush();
-          }
-        }
-      );
-
-      const hydratePlaylists = runPool(
-        playlistItems,
-        4,
-        () => isCancelled() || expired,
-        async (pl) => {
-          try {
-            const r = await fetch(
-              `/api/spotify/playlist-tracks?playlist_id=${encodeURIComponent(pl.id)}`,
-              { cache: "no-store", signal }
-            );
-            if (r.status === 401) {
-              expired = true;
-              if (!isCancelled()) setStatus("expired");
-              return;
-            }
-            if (r.ok) {
-              const body = (await r.json()) as {
-                tracks?: ReaderTrack[];
-                forbidden?: boolean;
-              };
-              if (!isCancelled()) {
-                if (body.forbidden) {
-                  setForbiddenPlaylists((prev) => ({
-                    ...prev,
-                    [pl.id]: true,
-                  }));
-                } else {
-                  pendingPlaylistTracks[pl.id] = body.tracks ?? [];
+              for (const pg of pages) {
+                if (pg && pg !== "expired" && pg.items.length > 0) {
+                  setFlatTracks((prev) => [...prev, ...pg.items]);
                 }
               }
             }
-          } catch {
-            /* one playlist failing shouldn't stop the rest */
-          } finally {
-            playlistDone++;
-            scheduleFlush();
           }
         }
-      );
-
-      await Promise.all([hydrateAlbums, hydratePlaylists]);
-      if (flushTimer) {
-        clearTimeout(flushTimer);
-        flushTimer = null;
-      }
-      flushNow();
-      if (!isCancelled()) {
-        setHydrate((prev) => ({
-          ...prev,
-          albumDone,
-          playlistDone,
-          active: false,
-        }));
+      } catch (err) {
+        if (aborted() || (err as Error)?.name === "AbortError") return;
+        /* keep whatever pages loaded */
+      } finally {
+        if (!aborted()) setTracksLoading(false);
       }
     }
 
-    void loadAll();
+    void load();
 
-    return () => {
-      controller.abort();
-      if (flushTimer) clearTimeout(flushTimer);
-    };
-  }, [reloadTick]);
+    return () => controller.abort();
+  }, [reloadTick, runSync]);
+
+  // ── Lazy track chunks for expanded albums / playlists ─────────────────────
+  const ensureAlbumTracks = useCallback(async (albumId: string) => {
+    setLoadingAlbums((prev) => ({ ...prev, [albumId]: true }));
+    try {
+      const res = await fetch(
+        `/api/spotify/snapshot/album-tracks?ids=${encodeURIComponent(albumId)}`,
+        { cache: "no-store" }
+      );
+      if (res.status === 401) {
+        setStatus("expired");
+        return;
+      }
+      if (res.ok) {
+        const body = (await res.json()) as {
+          tracksByAlbum?: Record<string, ReaderTrack[]>;
+        };
+        const tracks = body.tracksByAlbum?.[albumId] ?? [];
+        setAlbumTracks((prev) => ({ ...prev, [albumId]: tracks }));
+      } else {
+        setAlbumTracks((prev) => ({ ...prev, [albumId]: [] }));
+      }
+    } catch {
+      setAlbumTracks((prev) => ({ ...prev, [albumId]: [] }));
+    } finally {
+      setLoadingAlbums((prev) => {
+        const next = { ...prev };
+        delete next[albumId];
+        return next;
+      });
+    }
+  }, []);
+
+  const ensurePlaylistTracks = useCallback(async (playlistId: string) => {
+    setLoadingPlaylists((prev) => ({ ...prev, [playlistId]: true }));
+    try {
+      const res = await fetch(
+        `/api/spotify/snapshot/playlist-tracks?ids=${encodeURIComponent(playlistId)}`,
+        { cache: "no-store" }
+      );
+      if (res.status === 401) {
+        setStatus("expired");
+        return;
+      }
+      if (res.ok) {
+        const body = (await res.json()) as {
+          tracksByPlaylist?: Record<string, ReaderTrack[]>;
+          forbidden?: Record<string, true>;
+        };
+        if (body.forbidden?.[playlistId]) {
+          setForbiddenPlaylists((prev) => ({ ...prev, [playlistId]: true }));
+          setPlaylistTracks((prev) => ({ ...prev, [playlistId]: [] }));
+        } else {
+          const tracks = body.tracksByPlaylist?.[playlistId] ?? [];
+          setPlaylistTracks((prev) => ({ ...prev, [playlistId]: tracks }));
+        }
+      } else {
+        setPlaylistTracks((prev) => ({ ...prev, [playlistId]: [] }));
+      }
+    } catch {
+      setPlaylistTracks((prev) => ({ ...prev, [playlistId]: [] }));
+    } finally {
+      setLoadingPlaylists((prev) => {
+        const next = { ...prev };
+        delete next[playlistId];
+        return next;
+      });
+    }
+  }, []);
+
+  const toggleAlbum = (albumId: string) => {
+    const nextOpen = !expandedAlbums[albumId];
+    setExpandedAlbums((prev) => ({ ...prev, [albumId]: nextOpen }));
+    if (
+      nextOpen &&
+      albumTracks[albumId] === undefined &&
+      !loadingAlbums[albumId]
+    ) {
+      void ensureAlbumTracks(albumId);
+    }
+  };
+
+  const togglePlaylist = (playlistId: string) => {
+    const nextOpen = !expandedPlaylists[playlistId];
+    setExpandedPlaylists((prev) => ({ ...prev, [playlistId]: nextOpen }));
+    const forbidden =
+      !!forbiddenPlaylists[playlistId] ||
+      !!summary?.forbiddenPlaylists?.[playlistId];
+    if (
+      nextOpen &&
+      !forbidden &&
+      playlistTracks[playlistId] === undefined &&
+      !loadingPlaylists[playlistId]
+    ) {
+      void ensurePlaylistTracks(playlistId);
+    }
+  };
+
+  const counts = summary?.counts ?? {
+    liked: 0,
+    albums: 0,
+    playlists: 0,
+    artists: 0,
+    recent: 0,
+  };
+  const albums = summary?.albums ?? [];
+  const playlists = summary?.playlists ?? [];
+  const artists = summary?.artists ?? [];
+  const recent = summary?.recent ?? [];
+  const albumTrackCounts = summary?.albumTrackCounts ?? {};
+  const playlistTrackCounts = summary?.playlistTrackCounts ?? {};
 
   const q = search.trim().toLowerCase();
   const matches = useCallback(
@@ -412,20 +437,8 @@ export default function LibraryPage() {
     [q]
   );
 
-  // Flat, de-duplicated list across liked + album tracks + playlist tracks.
-  const everythingTracks = useMemo<ReaderTrack[]>(() => {
-    const all: ReaderTrack[] = [];
-    all.push(...liked);
-    for (const album of albums) {
-      const list = albumTracks[album.id];
-      if (list) all.push(...list);
-    }
-    for (const pl of playlists) {
-      const list = playlistTracks[pl.id];
-      if (list) all.push(...list);
-    }
-    return dedupeTracks(all);
-  }, [liked, albums, albumTracks, playlists, playlistTracks]);
+  // Flat, de-duplicated list — already de-duped server-side in the snapshot.
+  const everythingTracks = flatTracks;
 
   const filteredEverything = useMemo(
     () =>
@@ -445,17 +458,12 @@ export default function LibraryPage() {
     [playlists, matches]
   );
   const filteredArtists = useMemo(
-    () =>
-      artists.filter((a) =>
-        matches(`${a.name} ${a.genres.join(" ")}`)
-      ),
+    () => artists.filter((a) => matches(`${a.name} ${a.genres.join(" ")}`)),
     [artists, matches]
   );
   const filteredRecent = useMemo(
     () =>
-      recent.filter((t) =>
-        matches(`${t.name} ${t.artist} ${t.album}`)
-      ),
+      recent.filter((t) => matches(`${t.name} ${t.artist} ${t.album}`)),
     [recent, matches]
   );
 
@@ -525,38 +533,88 @@ export default function LibraryPage() {
     );
   }
 
-  const hydrateInProgress =
-    hydrate.active &&
-    (hydrate.albumDone < hydrate.albumTotal ||
-      hydrate.playlistDone < hydrate.playlistTotal);
+  // ── No snapshot yet — auto-started sync with progress ────────────────────
+  if (status === "empty" || !summary) {
+    return (
+      <div className="flex items-center justify-center p-6 min-h-[60vh]">
+        <div className="w-full max-w-md rounded-2xl bg-cream/[0.03] border border-cream/[0.08] p-6 flex flex-col items-center gap-4 text-center">
+          <div>
+            <h1 className="text-lg font-semibold text-cream">
+              No snapshot yet — Sync your Spotify library
+            </h1>
+            <p className="text-sm text-cream/50 mt-1">
+              The first sync reads your whole library once and stores it. After
+              that, this page loads instantly.
+            </p>
+          </div>
+          {syncing && (
+            <div className="flex items-center gap-2 text-sm text-cream/60">
+              <Loader2 size={14} className="animate-spin" />
+              <span>{syncProgressLabel(syncProgress)}</span>
+            </div>
+          )}
+          {syncError && !syncing && (
+            <div className="text-xs text-warning-light flex items-center gap-1.5">
+              <AlertCircle size={13} />
+              {syncError}
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={() => void runSync()}
+            disabled={syncing}
+            className="inline-flex items-center justify-center gap-2 h-11 px-5 rounded-xl bg-spotify text-base text-sm font-semibold hover:bg-spotify-hover transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+          >
+            <RefreshCw size={15} className={syncing ? "animate-spin" : ""} />
+            {syncing ? "Syncing…" : "Sync"}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const syncedLabel = formatSyncedAt(summary.syncedAt);
 
   return (
     <div className="max-w-6xl mx-auto p-4 sm:p-6 flex flex-col gap-4">
-      {/* Search + summary counts */}
+      {/* Search + Sync + summary counts */}
       <div className="flex flex-col gap-2">
-        <div className="relative">
-          <Search
-            size={16}
-            className="absolute left-3 top-1/2 -translate-y-1/2 text-cream/30 pointer-events-none"
-          />
-          <input
-            type="search"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search your Spotify…"
-            aria-label="Search your Spotify"
-            className="w-full h-10 pl-9 pr-9 rounded-xl bg-cream/[0.04] border border-cream/[0.06] text-sm text-cream/90 placeholder:text-cream/30 focus:outline-none focus:border-cream/20 transition-colors"
-          />
-          {search && (
-            <button
-              type="button"
-              onClick={() => setSearch("")}
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-cream/30 hover:text-cream/70 transition-colors"
-              aria-label="Clear search"
-            >
-              <X size={15} />
-            </button>
-          )}
+        <div className="flex items-center gap-2">
+          <div className="relative flex-1">
+            <Search
+              size={16}
+              className="absolute left-3 top-1/2 -translate-y-1/2 text-cream/30 pointer-events-none"
+            />
+            <input
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search your Spotify…"
+              aria-label="Search your Spotify"
+              className="w-full h-10 pl-9 pr-9 rounded-xl bg-cream/[0.04] border border-cream/[0.06] text-sm text-cream/90 placeholder:text-cream/30 focus:outline-none focus:border-cream/20 transition-colors"
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch("")}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-cream/30 hover:text-cream/70 transition-colors"
+                aria-label="Clear search"
+              >
+                <X size={15} />
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => void runSync()}
+            disabled={syncing}
+            aria-label="Sync Spotify library"
+            title="Sync Spotify library"
+            className="inline-flex items-center justify-center gap-1.5 h-10 px-3.5 rounded-xl bg-cream/[0.06] hover:bg-cream/[0.1] border border-cream/[0.08] text-sm text-cream/80 hover:text-cream transition-colors disabled:opacity-60 disabled:cursor-not-allowed flex-shrink-0"
+          >
+            <RefreshCw size={14} className={syncing ? "animate-spin" : ""} />
+            <span>{syncing ? "Syncing…" : "Sync"}</span>
+          </button>
         </div>
 
         <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-cream/50">
@@ -569,13 +627,22 @@ export default function LibraryPage() {
           <span>{counts.artists} artists</span>
           <span className="text-cream/20">·</span>
           <span>{counts.recent} recently played</span>
-          {hydrateInProgress && (
-            <span className="ml-2 inline-flex items-center gap-1.5 text-cream/30">
+          {syncedLabel && (
+            <>
+              <span className="text-cream/20">·</span>
+              <span className="text-cream/30">Synced {syncedLabel}</span>
+            </>
+          )}
+          {syncing && (
+            <span className="ml-2 inline-flex items-center gap-1.5 text-cream/40">
               <Loader2 size={11} className="animate-spin" />
-              Loading tracks… albums {hydrate.albumDone}/{hydrate.albumTotal}
-              {hydrate.playlistTotal > 0
-                ? ` · playlists ${hydrate.playlistDone}/${hydrate.playlistTotal}`
-                : ""}
+              {syncProgressLabel(syncProgress)}
+            </span>
+          )}
+          {syncError && !syncing && (
+            <span className="ml-2 inline-flex items-center gap-1.5 text-warning-light/80">
+              <AlertCircle size={11} />
+              {syncError}
             </span>
           )}
         </div>
@@ -612,15 +679,23 @@ export default function LibraryPage() {
       {tab === "everything" && (
         <section className="flex flex-col gap-1.5">
           <div className="text-xs text-cream/40">
-            {filteredEverything.length.toLocaleString()} track
-            {filteredEverything.length === 1 ? "" : "s"}
-            {hydrateInProgress ? " (loading more…)" : ""}
+            {(tracksLoading && filteredEverything.length === 0
+              ? flatTotal
+              : filteredEverything.length
+            ).toLocaleString()}{" "}
+            track
+            {(tracksLoading && filteredEverything.length === 0
+              ? flatTotal
+              : filteredEverything.length) === 1
+              ? ""
+              : "s"}
+            {tracksLoading ? " (loading…)" : ""}
           </div>
           {filteredEverything.length === 0 ? (
             <EmptyState
               label={
-                hydrateInProgress
-                  ? "Loading tracks from your Spotify…"
+                tracksLoading
+                  ? "Loading tracks from your snapshot…"
                   : "No tracks match your search."
               }
             />
@@ -653,7 +728,8 @@ export default function LibraryPage() {
               {filteredAlbums.slice(0, visibleCount).map((album) => {
                 const expanded = !!expandedAlbums[album.id];
                 const tracks = albumTracks[album.id];
-                const loadingTracks = tracks === undefined && hydrateInProgress;
+                const loadingTracks = loadingAlbums[album.id] === true;
+                const storedCount = albumTrackCounts[album.id];
                 return (
                   <div
                     key={album.id}
@@ -662,12 +738,7 @@ export default function LibraryPage() {
                     <div className="flex items-center gap-3 px-3 py-2.5 hover:bg-cream/[0.04] transition-colors">
                       <button
                         type="button"
-                        onClick={() =>
-                          setExpandedAlbums((prev) => ({
-                            ...prev,
-                            [album.id]: !prev[album.id],
-                          }))
-                        }
+                        onClick={() => toggleAlbum(album.id)}
                         aria-label={
                           expanded ? "Collapse album" : "Expand album"
                         }
@@ -682,12 +753,7 @@ export default function LibraryPage() {
                       </button>
                       <div
                         className="w-11 h-11 rounded-lg overflow-hidden bg-cream/[0.06] flex-shrink-0 cursor-pointer"
-                        onClick={() =>
-                          setExpandedAlbums((prev) => ({
-                            ...prev,
-                            [album.id]: !prev[album.id],
-                          }))
-                        }
+                        onClick={() => toggleAlbum(album.id)}
                       >
                         {album.cover_url ? (
                           // eslint-disable-next-line @next/next/no-img-element
@@ -705,12 +771,7 @@ export default function LibraryPage() {
                       </div>
                       <div
                         className="flex-1 min-w-0 cursor-pointer"
-                        onClick={() =>
-                          setExpandedAlbums((prev) => ({
-                            ...prev,
-                            [album.id]: !prev[album.id],
-                          }))
-                        }
+                        onClick={() => toggleAlbum(album.id)}
                       >
                         <div className="text-sm font-medium text-cream/90 truncate">
                           {album.name}
@@ -722,9 +783,11 @@ export default function LibraryPage() {
                             : ""}
                           {tracks
                             ? ` · ${tracks.length} tracks`
-                            : album.total_tracks
-                              ? ` · ${album.total_tracks} tracks`
-                              : ""}
+                            : storedCount
+                              ? ` · ${storedCount} tracks`
+                              : album.total_tracks
+                                ? ` · ${album.total_tracks} tracks`
+                                : ""}
                           {album.album_type && album.album_type !== "album"
                             ? ` · ${album.album_type}`
                             : ""}
@@ -751,20 +814,16 @@ export default function LibraryPage() {
                                   ...t,
                                   album: t.album || album.name,
                                   album_id: t.album_id ?? album.id,
-                                  cover_url:
-                                    t.cover_url ?? album.cover_url,
+                                  cover_url: t.cover_url ?? album.cover_url,
                                 }}
-                                index={t.track_number ?? i + 1}
+                                index={i + 1}
                                 showCover={false}
                               />
                             ))
                           )
                         ) : loadingTracks ? (
                           <div className="flex items-center gap-2 py-3 text-xs text-cream/40">
-                            <Loader2
-                              size={13}
-                              className="animate-spin"
-                            />
+                            <Loader2 size={13} className="animate-spin" />
                             Loading album tracks…
                           </div>
                         ) : (
@@ -803,8 +862,7 @@ export default function LibraryPage() {
                 const expanded = !!expandedPlaylists[pl.id];
                 const tracks = playlistTracks[pl.id];
                 const forbidden = !!forbiddenPlaylists[pl.id];
-                const loadingTracks =
-                  tracks === undefined && !forbidden && hydrateInProgress;
+                const loadingTracks = loadingPlaylists[pl.id] === true;
                 return (
                   <div
                     key={pl.id}
@@ -813,12 +871,7 @@ export default function LibraryPage() {
                     <div className="flex items-center gap-3 px-3 py-2.5 hover:bg-cream/[0.04] transition-colors">
                       <button
                         type="button"
-                        onClick={() =>
-                          setExpandedPlaylists((prev) => ({
-                            ...prev,
-                            [pl.id]: !prev[pl.id],
-                          }))
-                        }
+                        onClick={() => togglePlaylist(pl.id)}
                         aria-label={
                           expanded ? "Collapse playlist" : "Expand playlist"
                         }
@@ -833,12 +886,7 @@ export default function LibraryPage() {
                       </button>
                       <div
                         className="w-11 h-11 rounded-lg overflow-hidden bg-cream/[0.06] flex-shrink-0 cursor-pointer"
-                        onClick={() =>
-                          setExpandedPlaylists((prev) => ({
-                            ...prev,
-                            [pl.id]: !prev[pl.id],
-                          }))
-                        }
+                        onClick={() => togglePlaylist(pl.id)}
                       >
                         {pl.cover_url ? (
                           // eslint-disable-next-line @next/next/no-img-element
@@ -850,27 +898,19 @@ export default function LibraryPage() {
                           />
                         ) : (
                           <div className="w-full h-full flex items-center justify-center">
-                            <ListMusic
-                              size={18}
-                              className="text-cream/20"
-                            />
+                            <ListMusic size={18} className="text-cream/20" />
                           </div>
                         )}
                       </div>
                       <div
                         className="flex-1 min-w-0 cursor-pointer"
-                        onClick={() =>
-                          setExpandedPlaylists((prev) => ({
-                            ...prev,
-                            [pl.id]: !prev[pl.id],
-                          }))
-                        }
+                        onClick={() => togglePlaylist(pl.id)}
                       >
                         <div className="text-sm font-medium text-cream/90 truncate">
                           {pl.name}
                         </div>
                         <div className="text-xs text-cream/40 truncate">
-                          {pl.track_count} tracks
+                          {playlistTrackCounts[pl.id] ?? pl.track_count} tracks
                           {pl.owner ? ` · by ${pl.owner}` : ""}
                           {pl.public ? "" : " · Private"}
                         </div>
@@ -904,10 +944,7 @@ export default function LibraryPage() {
                           )
                         ) : loadingTracks ? (
                           <div className="flex items-center gap-2 py-3 text-xs text-cream/40">
-                            <Loader2
-                              size={13}
-                              className="animate-spin"
-                            />
+                            <Loader2 size={13} className="animate-spin" />
                             Loading playlist tracks…
                           </div>
                         ) : (
@@ -977,9 +1014,7 @@ export default function LibraryPage() {
                           : ""}
                       </div>
                     </div>
-                    <SpotifyLink
-                      href={spotifyOpenUrl("artist", artist.id)}
-                    />
+                    <SpotifyLink href={spotifyOpenUrl("artist", artist.id)} />
                   </div>
                 ))}
               </div>

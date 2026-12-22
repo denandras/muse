@@ -32,7 +32,8 @@ import type { NextResponse } from "next/server";
 
 export interface ReaderTrack {
   id: string;
-  uri: string | null;
+  /** Optional: stripped from stored snapshot tracks to keep the payload lean. */
+  uri?: string | null;
   name: string;
   artist: string;
   album: string;
