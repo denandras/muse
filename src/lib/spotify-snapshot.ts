@@ -621,6 +621,8 @@ export interface RunSyncChunkArgs {
   budgetMs?: number;
   /** Offset pages per summary paging batch (default SYNC_SUMMARY_BATCH_PAGES). */
   summaryBatchPages?: number;
+  /** Debug breadcrumb sink (no-op in production paths that do not pass it). */
+  log?: (step: string, detail?: unknown) => Promise<void> | void;
 }
 
 /**
@@ -658,8 +660,15 @@ export async function runSnapshotSyncChunk(
 
   // Wall-clock deadline for this chunk — well below Cloudflare's 100 s 524.
   const deadline = now() + budgetMs;
-
+  const log = args.log ?? (() => {});
+  await log("chunk:load:start");
   const row = await store.load(userId);
+  await log("chunk:load:end", {
+    hasRow: !!row,
+    hasData: !!row?.data,
+    albums: row?.data?.albums?.length ?? 0,
+    state: row?.syncState ?? null,
+  });
   const existingState = normalizeSyncState(row?.syncState);
   const shouldStartFresh =
     args.restart === true ||
@@ -731,6 +740,12 @@ export async function runSnapshotSyncChunk(
 
   // ── Album chunk ────────────────────────────────────────────────────────────
   const albumSlice = nextState.pendingAlbums.slice(0, albumBatch);
+  await log("chunk:phase", {
+    phase: albumSlice.length > 0 ? "albums" : "playlists",
+    albumSlice: albumSlice.length,
+    pendingAlbums: nextState.pendingAlbums.length,
+    albumTracksKeys: Object.keys(albumTracks).length,
+  });
   if (albumSlice.length > 0) {
     const albumsById = new Map(data.albums.map((a) => [a.id, a]));
     const attempted = new Set<string>();
@@ -739,13 +754,20 @@ export async function runSnapshotSyncChunk(
       concurrency,
       async (albumId) => {
         if (fatal) return;
+        const itemStart = now();
         try {
+          await log("album:start", { albumId });
           const res = await fetchAlbumTracks(session, albumId, fetchOpts);
           const album = albumsById.get(albumId);
           albumTracks[albumId] = res.tracks.map((t) =>
             enrichAlbumTrack(t, album)
           );
           attempted.add(albumId);
+          await log("album:done", {
+            albumId,
+            ms: now() - itemStart,
+            tracks: res.tracks.length,
+          });
         } catch (err) {
           if (err instanceof SpotifyApiError && err.status === 401) {
             fatal = err;
@@ -757,6 +779,12 @@ export async function runSnapshotSyncChunk(
       },
       { shouldStop: () => fatal !== null || deadlineReached() }
     );
+    await log("chunk:albumpool:end", {
+      attempted: attempted.size,
+      failed: failedAlbums.length,
+      overBudget: deadlineReached(),
+      msLeft: deadline - now(),
+    });
     nextState.pendingAlbums = nextState.pendingAlbums.filter(
       (id) => !attempted.has(id)
     );
@@ -840,7 +868,9 @@ export async function runSnapshotSyncChunk(
     };
   }
 
+  await log("chunk:save:start", { albumTracksKeys: Object.keys(albumTracks).length });
   await store.save(userId, { data: mergedData, syncState: nextState });
+  await log("chunk:save:end");
   const phase: SnapshotSyncPhase =
     nextState.pendingAlbums.length > 0 ? "albums" : "playlists";
   return {

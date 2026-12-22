@@ -88,6 +88,7 @@ export async function POST(request: NextRequest) {
       store: snapshotStore,
       cursor,
       restart,
+      log: dbg,
     });
     await dbg("chunk:end", { ms: Date.now() - t0, progress });
     const response = NextResponse.json(progress);
