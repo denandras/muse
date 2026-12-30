@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getCurrentUser, getValidAccessToken, mergeRefreshedCookies } from "@/lib/auth";
+import { getCurrentUser, getValidAccessToken, mergeRefreshedCookies, sessionSigningUnavailable } from "@/lib/auth";
 import { importSavedAlbums, type ImportProgressEvent } from "@/lib/spotify-import";
 
 /**
@@ -8,6 +8,8 @@ import { importSavedAlbums, type ImportProgressEvent } from "@/lib/spotify-impor
  * Prefer POST /api/sync/import for the unified pipeline.
  */
 export async function POST(request: NextRequest) {
+  const signingUnavailable = sessionSigningUnavailable()
+  if (signingUnavailable) return signingUnavailable
   const auth = await getCurrentUser(request);
   if (!auth) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });

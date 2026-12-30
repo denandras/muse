@@ -1,11 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getCurrentUser, mergeRefreshedCookies } from '@/lib/auth'
+import { getCurrentUser, mergeRefreshedCookies, sessionSigningUnavailable } from '@/lib/auth'
 
 const VALID_PLAY_COUNT_WINDOWS = ['all_time', 'this_year', '30d']
 const VALID_VIEW_MODES = ['albums', 'tracks', 'both']
 const VALID_THEMES = ['dark', 'light']
 
 export async function GET(request: NextRequest) {
+  const signingUnavailable = sessionSigningUnavailable()
+  if (signingUnavailable) return signingUnavailable
   const auth = await getCurrentUser(request)
   if (!auth) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
@@ -42,6 +44,8 @@ export async function GET(request: NextRequest) {
 }
 
 export async function PATCH(request: NextRequest) {
+  const signingUnavailable = sessionSigningUnavailable()
+  if (signingUnavailable) return signingUnavailable
   const auth = await getCurrentUser(request)
   if (!auth) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })

@@ -1,11 +1,11 @@
-import type { Mood } from "@/lib/types";
+import type { MoodView } from "@/lib/types";
 
 export default function MoodBadge({
   mood,
   onClick,
   active = false,
 }: {
-  mood: Mood;
+  mood: MoodView;
   onClick?: () => void;
   active?: boolean;
 }) {

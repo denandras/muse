@@ -1,11 +1,11 @@
-import type { Genre } from "@/lib/types";
+import type { GenreView } from "@/lib/types";
 
 export default function GenreBadge({
   genre,
   onClick,
   active = false,
 }: {
-  genre: Genre;
+  genre: GenreView;
   onClick?: () => void;
   active?: boolean;
 }) {

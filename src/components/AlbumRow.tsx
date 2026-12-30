@@ -9,7 +9,7 @@ import {
   Disc3,
   Pencil,
 } from "lucide-react";
-import type { Album, Track } from "@/lib/types";
+import type { AlbumView, TrackView } from "@/lib/types";
 import StarRating from "./StarRating";
 import FavoriteToggle from "./FavoriteToggle";
 import GenreBadge from "./GenreBadge";
@@ -17,15 +17,15 @@ import MoodBadge from "./MoodBadge";
 import TrackRow from "./TrackRow";
 
 interface AlbumRowProps {
-  album: Album;
-  tracks?: Track[];
+  album: AlbumView;
+  tracks?: TrackView[];
   onRate?: (stars: number | null) => void;
   onRateTrack?: (trackId: string, stars: number | null) => void;
   onToggleFavorite?: (value: boolean) => void;
   onToggleTrackFavorite?: (trackId: string, value: boolean) => void;
   onOpenTrackDetail?: (trackId: string) => void;
   onOpenAlbumDetail?: () => void;
-  /** When true, star rating, favorite toggle, and edit pencil are read-only (no interaction). Used on public profile pages. */
+  /** When true, star rating, favorite toggle, edit pencil and album notes are read-only (no interaction). Used on public profile pages. */
   readOnly?: boolean;
 }
 
@@ -175,7 +175,8 @@ export default function AlbumRow({
                 </div>
               ) : null}
 
-              {album.notes && (
+              {/* Album notes are the owner's private notes: never shown in read-only (public profile) mode. */}
+              {!readOnly && album.notes && (
                 <div className="text-xs text-cream/50 italic px-3 py-2 rounded-lg bg-cream/[0.03] border border-cream/[0.04] mb-1">
                   “{album.notes}”
                 </div>

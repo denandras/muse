@@ -4,6 +4,7 @@ import {
   getValidAccessToken,
   refreshOn401,
   mergeRefreshedCookies,
+  sessionSigningUnavailable,
 } from "@/lib/auth";
 import {
   fetchEverythingSummary,
@@ -31,6 +32,8 @@ export const maxDuration = 60;
 const CACHE_KEY = "everything";
 
 export async function GET(request: NextRequest) {
+  const signingUnavailable = sessionSigningUnavailable()
+  if (signingUnavailable) return signingUnavailable
   const auth = await getCurrentUser(request);
   if (!auth) {
     return NextResponse.json(

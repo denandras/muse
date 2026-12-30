@@ -1,6 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { supabaseServer } from './supabase-server'
 import type { User } from './types'
+import {
+  isSessionSigningConfigured,
+  signSessionUserId,
+  verifySessionUserId,
+} from './session-cookie'
+
+export {
+  isSessionSigningConfigured,
+  signSessionUserId,
+  verifySessionUserId,
+} from './session-cookie'
 
 export interface AuthResult {
   user: User
@@ -31,6 +42,20 @@ const REFRESH_TOKEN_COOKIE = 'spotify_refresh_token'
 const USER_ID_COOKIE = 'spotify_user_id'
 const SECURE = process.env.NODE_ENV === 'production'
 const COOKIE_MAX_AGE = 30 * 24 * 60 * 60 // 30 days
+
+/**
+ * Returns a 503 response when SESSION_SECRET is missing, otherwise null.
+ * Call this at the top of authenticated handlers before `getCurrentUser`
+ * so a misconfigured deployment fails loudly instead of looking like
+ * "everyone is logged out".
+ */
+export function sessionSigningUnavailable(): NextResponse | null {
+  if (isSessionSigningConfigured()) return null
+  return NextResponse.json(
+    { error: 'Session signing is not configured' },
+    { status: 503 }
+  )
+}
 
 /**
  * Refreshes an expired access token using the refresh_token cookie.
@@ -86,8 +111,10 @@ function buildRefreshResponse(data: TokenRefreshResult): NextResponse {
 /**
  * Authenticates the current request.
  *
- * Session identity is based on the `spotify_user_id` cookie (long-lived,
- * 30 days) + Supabase user lookup. This decouples "is the user logged in"
+ * Session identity is based on the signed `spotify_user_id` cookie (long-lived,
+ * 30 days: `<spotify_id>.<hmac-sha256>`, see verifySessionUserId) + Supabase
+ * user lookup. An unsigned or badly signed cookie is treated as "not logged
+ * in". This decouples "is the user logged in"
  * from "does the Spotify access token work" — the access token is only
  * needed for Spotify API calls, not for session validation.
  *
@@ -104,6 +131,9 @@ export async function getCurrentUser(
   const accessToken = request.cookies.get(ACCESS_TOKEN_COOKIE)?.value
   const refreshToken = request.cookies.get(REFRESH_TOKEN_COOKIE)?.value
   const userIdCookie = request.cookies.get(USER_ID_COOKIE)?.value
+  // Only a correctly signed identity cookie counts. A missing, unsigned or
+  // tampered cookie verifies to null and is treated like "not logged in".
+  const verifiedUserId = verifySessionUserId(userIdCookie)
   const pendingProfile = request.cookies.get('spotify_pending_profile')?.value
 
   // Case 1: No identity cookie, but we have a pending profile flag.
@@ -112,7 +142,7 @@ export async function getCurrentUser(
   // But before that — if /v1/me is rate-limited, we can't get the ID.
   // However, if there's only ONE user in the database (single-user app),
   // we can just use that user. This is a pragmatic shortcut for now.
-  if (!userIdCookie && pendingProfile) {
+  if (!verifiedUserId && pendingProfile) {
     // Try /v1/me first
     let profile = await tryFetchProfile(accessToken)
 
@@ -142,10 +172,12 @@ export async function getCurrentUser(
       await supabaseServer.from('sync_state').upsert({ user_id: user.id }, { onConflict: 'user_id', ignoreDuplicates: true })
       await supabaseServer.from('user_settings').upsert({ user_id: user.id }, { onConflict: 'user_id', ignoreDuplicates: true })
 
-      // Upgrade the pending cookie to a real user_id cookie
+      // Upgrade the pending cookie to a signed user_id cookie
+      const signedUserId = signSessionUserId(profile.id)
+      if (!signedUserId) return null
       const upgradeResponse = NextResponse.json({ ok: true })
       upgradeResponse.cookies.delete('spotify_pending_profile')
-      upgradeResponse.cookies.set(USER_ID_COOKIE, profile.id, {
+      upgradeResponse.cookies.set(USER_ID_COOKIE, signedUserId, {
         httpOnly: true,
         secure: SECURE,
         sameSite: 'lax',
@@ -170,17 +202,17 @@ export async function getCurrentUser(
     return null
   }
 
-  // Case 2: No identity at all → not logged in
-  if (!userIdCookie) return null
+  // Case 2: No (valid) identity → not logged in
+  if (!verifiedUserId) return null
 
-  // Case 3: We have a user_id cookie — look up the user in Supabase.
+  // Case 3: We have a signed user_id cookie — look up the user in Supabase.
   // This is the fast path: no Spotify API call needed for session validation.
   const { data: user } = await supabaseServer
     .from('users')
     .select(
       'id, spotify_id, display_name, email, avatar_url, spotify_product, profile_public'
     )
-    .eq('spotify_id', userIdCookie)
+    .eq('spotify_id', verifiedUserId)
     .maybeSingle()
 
   if (!user) {

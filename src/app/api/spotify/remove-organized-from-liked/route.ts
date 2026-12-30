@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getCurrentUser, getValidAccessToken, mergeRefreshedCookies } from '@/lib/auth'
+import { getCurrentUser, getValidAccessToken, mergeRefreshedCookies, sessionSigningUnavailable } from '@/lib/auth'
 
 interface OrganizedTrack {
   id: string
@@ -7,6 +7,8 @@ interface OrganizedTrack {
 }
 
 export async function POST(request: NextRequest) {
+  const signingUnavailable = sessionSigningUnavailable()
+  if (signingUnavailable) return signingUnavailable
   const auth = await getCurrentUser(request)
   if (!auth) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })

@@ -1,13 +1,14 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
+import { verifySessionUserId } from "@/lib/session-cookie";
 
 /**
  * Next.js 16 proxy (formerly middleware.ts).
- * Protects authenticated routes by checking the spotify_access_token cookie.
+ * Defence-in-depth gate for private pages: redirect to / unless the signed
+ * session identity cookie verifies. API routes still re-check getCurrentUser.
  */
-export function proxy(request: NextRequest) {
+export default function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
-  const token = request.cookies.get("spotify_access_token")?.value;
 
   // Allow Spotify OAuth endpoints without auth
   const isAuthEndpoint =
@@ -17,8 +18,9 @@ export function proxy(request: NextRequest) {
     return NextResponse.next();
   }
 
-  // Protected routes — redirect to / if no token
-  if (!token) {
+  // Session identity is the signed spotify_user_id cookie, not the short-lived
+  // access token (which expires after 1h while the session lives for 30 days).
+  if (!verifySessionUserId(request.cookies.get("spotify_user_id")?.value)) {
     return NextResponse.redirect(new URL("/", request.url));
   }
 
@@ -31,6 +33,9 @@ export const config = {
     "/genres/:path*",
     "/moods/:path*",
     "/settings/:path*",
+    "/playlists/:path*",
+    // /profile is deliberately NOT matched: /profile/<spotify_id> is the
+    // public share page and must stay reachable without a session.
     "/api/spotify/token",
     "/api/spotify/refresh",
     "/api/spotify/disconnect",

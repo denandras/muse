@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getCurrentUser, getValidAccessToken, refreshOn401, mergeRefreshedCookies } from "@/lib/auth";
+import { getCurrentUser, getValidAccessToken, refreshOn401, mergeRefreshedCookies, sessionSigningUnavailable } from "@/lib/auth";
 
 /**
  * GET /api/spotify/playlists
@@ -7,6 +7,8 @@ import { getCurrentUser, getValidAccessToken, refreshOn401, mergeRefreshedCookie
  * Fetches the first 50 playlists (one API call).
  */
 export async function GET(request: NextRequest) {
+  const signingUnavailable = sessionSigningUnavailable()
+  if (signingUnavailable) return signingUnavailable
   const auth = await getCurrentUser(request);
   if (!auth) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });

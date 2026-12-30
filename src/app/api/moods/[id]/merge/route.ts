@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getCurrentUser, mergeRefreshedCookies } from '@/lib/auth'
+import { getCurrentUser, mergeRefreshedCookies, sessionSigningUnavailable } from '@/lib/auth'
 
 /**
  * POST /api/moods/[id]/merge
@@ -18,6 +18,8 @@ export async function POST(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const signingUnavailable = sessionSigningUnavailable()
+  if (signingUnavailable) return signingUnavailable
   const auth = await getCurrentUser(request)
   if (!auth) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })

@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState, useCallback } from "react";
 import { motion } from "framer-motion";
 import { Loader2, ChevronLeft, ChevronRight, Search, X } from "lucide-react";
-import type { Album, Genre, Mood, Track, ViewMode, SortKey, SortDirection } from "@/lib/types";
+import type { AlbumView, GenreView, MoodView, TrackView, ViewMode, SortKey, SortDirection } from "@/lib/types";
 import FilterBar, { type FilterState } from "@/components/FilterBar";
 import ViewModeSwitch from "@/components/ViewModeSwitch";
 import TrackRow from "@/components/TrackRow";
@@ -12,26 +12,26 @@ import AlbumRow from "@/components/AlbumRow";
 // ── Types ──────────────────────────────────────────────────────────────────
 
 interface ProfileMusicExplorerProps {
-  tracks: Track[];
-  albums: Album[];
-  genres: Genre[];
-  moods: Mood[];
+  tracks: TrackView[];
+  albums: AlbumView[];
+  genres: GenreView[];
+  moods: MoodView[];
 }
 
 // Unified list type — albums and tracks interleaved in sort order,
 // same pattern as the library page.
 type UnifiedItem =
-  | { kind: "album"; album: Album }
-  | { kind: "track"; track: Track };
+  | { kind: "album"; album: AlbumView }
+  | { kind: "track"; track: TrackView };
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
 // Build a tree from the flat genre list (same as FilterBar / library page).
 // The API returns flat rows with parent_id but no children array.
-function buildGenreTree(flat: Genre[]): Genre[] {
-  const map = new Map<string, Genre>();
+function buildGenreTree(flat: GenreView[]): GenreView[] {
+  const map = new Map<string, GenreView>();
   flat.forEach((g) => map.set(g.id, { ...g, children: [] }));
-  const roots: Genre[] = [];
+  const roots: GenreView[] = [];
   map.forEach((g) => {
     if (g.parent_id && map.has(g.parent_id)) {
       map.get(g.parent_id)!.children!.push(g);
@@ -39,7 +39,7 @@ function buildGenreTree(flat: Genre[]): Genre[] {
       roots.push(g);
     }
   });
-  const sortRec = (list: Genre[]) => {
+  const sortRec = (list: GenreView[]) => {
     list.sort(
       (a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name)
     );
@@ -77,8 +77,8 @@ function sortUnified(
     case "stars":
       return ((aStars ?? 0) - (bStars ?? 0)) * mul;
     case "play_count": {
-      const aCount = a.kind === "album" ? 0 : a.track.play_count_all_time;
-      const bCount = b.kind === "album" ? 0 : b.track.play_count_all_time;
+      const aCount = a.kind === "album" ? 0 : (a.track.play_count_all_time ?? 0);
+      const bCount = b.kind === "album" ? 0 : (b.track.play_count_all_time ?? 0);
       return (aCount - bCount) * mul;
     }
     case "added_at":
@@ -101,8 +101,8 @@ function sortUnified(
 }
 
 function sortTracks(
-  a: Track,
-  b: Track,
+  a: TrackView,
+  b: TrackView,
   key: SortKey,
   direction: SortDirection
 ): number {
@@ -117,7 +117,7 @@ function sortTracks(
     case "stars":
       return ((a.stars ?? 0) - (b.stars ?? 0)) * mul;
     case "play_count":
-      return (a.play_count_all_time - b.play_count_all_time) * mul;
+      return ((a.play_count_all_time ?? 0) - (b.play_count_all_time ?? 0)) * mul;
     case "added_at":
       return (new Date(a.added_at).getTime() - new Date(b.added_at).getTime()) * mul;
     case "last_played_at": {
@@ -136,8 +136,8 @@ function sortTracks(
 }
 
 function sortAlbums(
-  a: Album,
-  b: Album,
+  a: AlbumView,
+  b: AlbumView,
   key: SortKey,
   direction: SortDirection
 ): number {
@@ -230,7 +230,7 @@ export default function ProfileMusicExplorer({
 
   const genreDescendantIds = useMemo(() => {
     const descMap = new Map<string, Set<string>>();
-    const collect = (genre: Genre): Set<string> => {
+    const collect = (genre: GenreView): Set<string> => {
       const set = new Set<string>();
       if (genre.children?.length) {
         for (const child of genre.children) {
@@ -306,7 +306,7 @@ export default function ProfileMusicExplorer({
   // MUST be declared before filteredAlbums (which uses it for the duration
   // filter) — useMemo TDZ ordering rule.
   const tracksByAlbum = useMemo(() => {
-    const map = new Map<string, Track[]>();
+    const map = new Map<string, TrackView[]>();
     tracks.forEach((t) => {
       if (!t.album_spotify_id) return;
       const arr = map.get(t.album_spotify_id) ?? [];

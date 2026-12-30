@@ -4,6 +4,7 @@ import {
   getValidAccessToken,
   refreshOn401,
   mergeRefreshedCookies,
+  sessionSigningUnavailable,
 } from "@/lib/auth";
 import { snapshotStore } from "@/lib/snapshot-store";
 import { SpotifyApiError, type SpotifySession } from "@/lib/spotify-reader";
@@ -38,6 +39,8 @@ export const maxDuration = 300;
 export const dynamic = "force-dynamic";
 
 export async function POST(request: NextRequest) {
+  const signingUnavailable = sessionSigningUnavailable()
+  if (signingUnavailable) return signingUnavailable
   const auth = await getCurrentUser(request);
   if (!auth) {
     return NextResponse.json(

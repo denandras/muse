@@ -2,7 +2,7 @@
 
 import { useMemo, useState, useRef, useEffect } from "react";
 import { ArrowUp, ArrowDown, Heart, ListMusic, Clock } from "lucide-react";
-import type { Genre, Mood, SortKey, SortDirection } from "@/lib/types";
+import type { GenreView, MoodView, SortKey, SortDirection } from "@/lib/types";
 import TriStateFilter, {
   type TriStateMap,
 } from "./TriStateFilter";
@@ -11,10 +11,10 @@ import CustomDropdown from "./CustomDropdown";
 // Build a tree from the flat genre list returned by the API.
 // The API returns { genres: [...] } where each genre has a parent_id
 // but no children array. The TriStateFilter needs depth/hierarchy info.
-function buildGenreTree(flat: Genre[]): Genre[] {
-  const map = new Map<string, Genre>();
+function buildGenreTree(flat: GenreView[]): GenreView[] {
+  const map = new Map<string, GenreView>();
   flat.forEach((g) => map.set(g.id, { ...g, children: [] }));
-  const roots: Genre[] = [];
+  const roots: GenreView[] = [];
   map.forEach((g) => {
     if (g.parent_id && map.has(g.parent_id)) {
       map.get(g.parent_id)!.children!.push(g);
@@ -22,7 +22,7 @@ function buildGenreTree(flat: Genre[]): Genre[] {
       roots.push(g);
     }
   });
-  const sortRec = (list: Genre[]) => {
+  const sortRec = (list: GenreView[]) => {
     list.sort(
       (a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name)
     );
@@ -50,8 +50,8 @@ export interface FilterState {
 interface FilterBarProps {
   filters: FilterState;
   onChange: (next: Partial<FilterState>) => void;
-  genres: Genre[];
-  moods: Mood[];
+  genres: GenreView[];
+  moods: MoodView[];
   /** Min track duration in seconds across the library (for the duration slider range). */
   durationMin?: number;
   /** Max track duration in seconds across the library (for the duration slider range). */
@@ -96,7 +96,7 @@ export default function FilterBar({
   // Items are in DFS order so the TriStateFilter can show/hide subtrees
   // when a parent is collapsed.
   const flatGenres: { id: string; label: string; depth: number; parentId: string | null; hasChildren: boolean }[] = [];
-  const walk = (list: Genre[], depth: number, parentId: string | null) => {
+  const walk = (list: GenreView[], depth: number, parentId: string | null) => {
     list.forEach((g) => {
       const hasChildren = !!g.children?.length;
       flatGenres.push({ id: g.id, label: g.name, depth, parentId, hasChildren });

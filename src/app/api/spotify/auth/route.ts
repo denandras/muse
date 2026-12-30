@@ -21,11 +21,16 @@ export async function GET() {
       ? process.env.SPOTIFY_REDIRECT_URI_PROD!
       : process.env.SPOTIFY_REDIRECT_URI_DEV!;
 
+  // CSRF nonce: the callback only trusts this authorization if the state
+  // Spotify echoes back matches the httpOnly cookie set here.
+  const state = crypto.randomUUID();
+
   const params = new URLSearchParams({
     client_id: clientId,
     response_type: "code",
     redirect_uri: redirectUri,
     scope: SCOPES,
+    state,
     // show_dialog forces Spotify to always show the consent screen,
     // which ensures a fresh authorization even if the user is already
     // logged in to Spotify with a stale session.
@@ -40,6 +45,14 @@ export async function GET() {
   // cookie — the user's identity doesn't change between re-auths, and keeping
   // it means the session stays valid even if /v1/me is rate-limited during
   // the callback.
+  response.cookies.set("spotify_oauth_state", state, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === "production",
+    sameSite: "lax",
+    maxAge: 600,
+    path: "/",
+  });
+
   response.cookies.delete("spotify_access_token");
   response.cookies.delete("spotify_refresh_token");
   response.cookies.delete("spotify_pending_profile");

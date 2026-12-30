@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getCurrentUser, getValidAccessToken, mergeRefreshedCookies } from '@/lib/auth'
+import { getCurrentUser, getValidAccessToken, mergeRefreshedCookies, sessionSigningUnavailable } from '@/lib/auth'
 
 export async function GET(request: NextRequest) {
+  const signingUnavailable = sessionSigningUnavailable()
+  if (signingUnavailable) return signingUnavailable
   const auth = await getCurrentUser(request)
   if (!auth) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })

@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getCurrentUser, mergeRefreshedCookies } from '@/lib/auth'
+import { getCurrentUser, mergeRefreshedCookies, sessionSigningUnavailable } from '@/lib/auth'
 
 const MAX_DEPTH = 15
 
 export async function GET(request: NextRequest) {
+  const signingUnavailable = sessionSigningUnavailable()
+  if (signingUnavailable) return signingUnavailable
   const auth = await getCurrentUser(request)
   if (!auth) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
@@ -31,6 +33,8 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
+  const signingUnavailable = sessionSigningUnavailable()
+  if (signingUnavailable) return signingUnavailable
   const auth = await getCurrentUser(request)
   if (!auth) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })

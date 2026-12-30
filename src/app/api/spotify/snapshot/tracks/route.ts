@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getCurrentUser, mergeRefreshedCookies } from "@/lib/auth";
+import { getCurrentUser, mergeRefreshedCookies, sessionSigningUnavailable } from "@/lib/auth";
 import { loadSnapshotRow } from "@/lib/snapshot-store";
 import {
   paginateSnapshotTracks,
@@ -16,6 +16,8 @@ import {
 export const dynamic = "force-dynamic";
 
 export async function GET(request: NextRequest) {
+  const signingUnavailable = sessionSigningUnavailable()
+  if (signingUnavailable) return signingUnavailable
   const auth = await getCurrentUser(request);
   if (!auth) {
     return NextResponse.json(

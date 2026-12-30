@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getCurrentUser, getValidAccessToken, refreshOn401, mergeRefreshedCookies } from "@/lib/auth";
+import { getCurrentUser, getValidAccessToken, refreshOn401, mergeRefreshedCookies, sessionSigningUnavailable } from "@/lib/auth";
 import { supabaseServer } from "@/lib/supabase-server";
 
 /**
@@ -20,6 +20,8 @@ import { supabaseServer } from "@/lib/supabase-server";
 export const maxDuration = 300;
 
 export async function POST(request: NextRequest) {
+  const signingUnavailable = sessionSigningUnavailable()
+  if (signingUnavailable) return signingUnavailable
   const auth = await getCurrentUser(request);
   if (!auth) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -51,9 +53,77 @@ export async function POST(request: NextRequest) {
       { status: 400 }
     );
   }
+  if (typeof playlistId !== "string" || !/^[A-Za-z0-9]{16,40}$/.test(playlistId)) {
+    return NextResponse.json(
+      { error: "Invalid playlist_id" },
+      { status: 400 }
+    );
+  }
 
-  const genreIds = body.genreIds ?? [];
-  const moodIds = body.moodIds ?? [];
+  const MAX_TAG_IDS = 50;
+  const cleanIds = (value: unknown): string[] => {
+    if (!Array.isArray(value)) return [];
+    const seen = new Set<string>();
+    for (const v of value) {
+      if (typeof v === "string" && v.length > 0) seen.add(v);
+    }
+    return [...seen];
+  };
+  const genreIds = cleanIds(body.genreIds);
+  const moodIds = cleanIds(body.moodIds);
+  if (genreIds.length > MAX_TAG_IDS || moodIds.length > MAX_TAG_IDS) {
+    return NextResponse.json(
+      { error: `Too many tag ids (max ${MAX_TAG_IDS})` },
+      { status: 400 }
+    );
+  }
+
+  // Validate that every supplied genre/mood belongs to this user before any
+  // write happens. The DB only has FKs to genres/moods, so without this check
+  // a caller could tag their tracks with another account's genre/mood.
+  if (genreIds.length > 0) {
+    const { data: validGenres, error: ge } = await supabase
+      .from("genres")
+      .select("id")
+      .in("id", genreIds)
+      .eq("user_id", user.id);
+    if (ge) {
+      return NextResponse.json(
+        { error: "Genre validation failed", detail: ge.message },
+        { status: 500 }
+      );
+    }
+    const validIds = new Set((validGenres ?? []).map((g: { id: string }) => g.id));
+    const invalid = genreIds.filter((g) => !validIds.has(g));
+    if (invalid.length > 0) {
+      return NextResponse.json(
+        { error: "Genre not found", detail: { invalid } },
+        { status: 404 }
+      );
+    }
+  }
+
+  if (moodIds.length > 0) {
+    const { data: validMoods, error: me } = await supabase
+      .from("moods")
+      .select("id")
+      .in("id", moodIds)
+      .eq("user_id", user.id);
+    if (me) {
+      return NextResponse.json(
+        { error: "Mood validation failed", detail: me.message },
+        { status: 500 }
+      );
+    }
+    const validIds = new Set((validMoods ?? []).map((m: { id: string }) => m.id));
+    const invalid = moodIds.filter((m) => !validIds.has(m));
+    if (invalid.length > 0) {
+      return NextResponse.json(
+        { error: "Mood not found", detail: { invalid } },
+        { status: 404 }
+      );
+    }
+  }
 
   interface PlaylistTrack {
     item: {
@@ -84,7 +154,7 @@ export async function POST(request: NextRequest) {
     });
   };
 
-  const firstUrl = `https://api.spotify.com/v1/playlists/${playlistId}/items?limit=100&offset=0`;
+  const firstUrl = `https://api.spotify.com/v1/playlists/${encodeURIComponent(playlistId)}/items?limit=100&offset=0`;
 
   const trackRows: Array<Record<string, unknown>> = [];
   let total = 0;

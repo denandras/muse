@@ -4,6 +4,7 @@ import {
   getValidAccessToken,
   refreshOn401,
   mergeRefreshedCookies,
+  sessionSigningUnavailable,
 } from "@/lib/auth";
 import {
   fetchPlaylistTracks,
@@ -32,6 +33,8 @@ import {
 export const maxDuration = 120;
 
 export async function GET(request: NextRequest) {
+  const signingUnavailable = sessionSigningUnavailable()
+  if (signingUnavailable) return signingUnavailable
   const auth = await getCurrentUser(request);
   if (!auth) {
     return NextResponse.json(

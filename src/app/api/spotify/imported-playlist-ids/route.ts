@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getCurrentUser, mergeRefreshedCookies } from "@/lib/auth";
+import { getCurrentUser, mergeRefreshedCookies, sessionSigningUnavailable } from "@/lib/auth";
 
 /**
  * GET /api/spotify/imported-playlist-ids
@@ -23,6 +23,8 @@ import { getCurrentUser, mergeRefreshedCookies } from "@/lib/auth";
  * (a text[] column). We read it here.
  */
 export async function GET(request: NextRequest) {
+  const signingUnavailable = sessionSigningUnavailable()
+  if (signingUnavailable) return signingUnavailable
   const auth = await getCurrentUser(request);
   if (!auth) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });

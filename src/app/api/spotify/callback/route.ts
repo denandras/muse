@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { COOKIE_NAMES, SECURE, COOKIE_MAX_AGE } from "@/lib/auth";
+import { COOKIE_NAMES, SECURE, COOKIE_MAX_AGE, signSessionUserId } from "@/lib/auth";
 import { clearReaderCache } from "@/lib/spotify-reader";
 
 export async function GET(request: NextRequest) {
@@ -14,11 +14,26 @@ export async function GET(request: NextRequest) {
     ? `${forwardedProto}://${forwardedHost}`
     : new URL(request.url).origin;
 
+  // The state cookie is single-use; every response after it is read clears it.
+  const redirect = (path: string) => {
+    const res = NextResponse.redirect(new URL(path, origin));
+    res.cookies.delete("spotify_oauth_state");
+    return res;
+  };
+
+  // Verify the authorization was started by this browser before exchanging
+  // anything — missing/mismatched state fails closed.
+  const state = searchParams.get("state");
+  const expectedState = request.cookies.get("spotify_oauth_state")?.value;
+  if (!state || !expectedState || state !== expectedState) {
+    return redirect("/?spotify_error=state_mismatch");
+  }
+
   if (error) {
-    return NextResponse.redirect(new URL(`/?spotify_error=${error}`, origin));
+    return redirect(`/?spotify_error=${error}`);
   }
   if (!code) {
-    return NextResponse.redirect(new URL("/?spotify_error=no_code", origin));
+    return redirect("/?spotify_error=no_code");
   }
 
   const clientId = process.env.SPOTIFY_CLIENT_ID!;
@@ -45,7 +60,7 @@ export async function GET(request: NextRequest) {
   if (!tokenRes.ok) {
     const text = await tokenRes.text();
     console.error("[spotify/callback] Token exchange failed:", tokenRes.status, text);
-    return NextResponse.redirect(new URL("/?spotify_error=token_exchange", origin));
+    return redirect("/?spotify_error=token_exchange");
   }
 
   const tokens = await tokenRes.json();
@@ -54,7 +69,7 @@ export async function GET(request: NextRequest) {
 
   if (!accessToken || !refreshToken) {
     console.error("[spotify/callback] Missing token in exchange response");
-    return NextResponse.redirect(new URL("/?spotify_error=token_exchange", origin));
+    return redirect("/?spotify_error=token_exchange");
   }
 
   // Fresh authorization — drop any cached reader responses (e.g. a section
@@ -66,6 +81,7 @@ export async function GET(request: NextRequest) {
   // The profile fetch and Supabase upsert happen lazily in getCurrentUser
   // when the session is checked on /library.
   const response = NextResponse.redirect(new URL("/library", origin));
+  response.cookies.delete("spotify_oauth_state");
 
   // Set the pending profile cookie — tells getCurrentUser to fetch /v1/me
   // on the first session check and create the user row + spotify_user_id cookie.
@@ -104,8 +120,10 @@ export async function GET(request: NextRequest) {
     });
     if (meRes.ok) {
       const me = await meRes.json();
-      if (me.id) {
-        response.cookies.set(COOKIE_NAMES.USER_ID, String(me.id), {
+      // The identity cookie is a signed credential — never the bare id.
+      const signedUserId = me.id ? signSessionUserId(String(me.id)) : null;
+      if (signedUserId) {
+        response.cookies.set(COOKIE_NAMES.USER_ID, signedUserId, {
           httpOnly: true,
           secure: SECURE,
           sameSite: "lax",

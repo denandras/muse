@@ -2,7 +2,7 @@
 
 import { ExternalLink, Music, Check, Pencil } from "lucide-react";
 import { motion } from "framer-motion";
-import type { Track } from "@/lib/types";
+import type { TrackView } from "@/lib/types";
 import StarRating from "./StarRating";
 import FavoriteToggle from "./FavoriteToggle";
 import GenreBadge from "./GenreBadge";
@@ -24,7 +24,7 @@ import MoodBadge from "./MoodBadge";
  * right is "Open in Spotify" (an external link), never an in-app Play button.
  */
 interface TrackRowProps {
-  track: Track;
+  track: TrackView;
   /** 1-based display number shown to the left of the title. Omit to hide. */
   displayNumber?: number;
   onRate?: (stars: number | null) => void;

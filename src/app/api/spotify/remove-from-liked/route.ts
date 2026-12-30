@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getCurrentUser, getValidAccessToken, mergeRefreshedCookies } from '@/lib/auth'
+import { getCurrentUser, getValidAccessToken, mergeRefreshedCookies, sessionSigningUnavailable } from '@/lib/auth'
 
 /**
  * Removes a single track from the user's Spotify "Liked Songs" by calling
@@ -9,6 +9,8 @@ import { getCurrentUser, getValidAccessToken, mergeRefreshedCookies } from '@/li
  * Body: { track_id: string }  (the Muse internal track UUID)
  */
 export async function DELETE(request: NextRequest) {
+  const signingUnavailable = sessionSigningUnavailable()
+  if (signingUnavailable) return signingUnavailable
   const auth = await getCurrentUser(request)
   if (!auth) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })

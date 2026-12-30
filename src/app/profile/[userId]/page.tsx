@@ -2,21 +2,20 @@ import Link from "next/link";
 import { Music2, Lock } from "lucide-react";
 import type { Metadata } from "next";
 import { supabaseServer } from "@/lib/supabase-server";
-import type { Track, Album, Genre, Mood } from "@/lib/types";
+import type { TrackView, AlbumView, GenreView, MoodView } from "@/lib/types";
 import ProfileMusicExplorer from "./ProfileMusicExplorer";
 
 interface ProfileData {
   user: {
-    id: string;
     display_name: string | null;
     avatar_url: string | null;
     profile_public: boolean;
   };
-  genres: Genre[];
-  moods: Mood[];
+  genres: GenreView[];
+  moods: MoodView[];
   totals: { tracks: number; albums: number };
-  tracks: Track[];
-  albums: Album[];
+  tracks: TrackView[];
+  albums: AlbumView[];
 }
 
 async function getProfileData(userId: string): Promise<ProfileData | null> {
@@ -52,61 +51,47 @@ async function getProfileData(userId: string): Promise<ProfileData | null> {
     // track counts via track_genres join. The FilterBar's TriStateFilter
     // needs parent_id + depth to build the tree, so we fetch the full
     // genre shape (not just id/name/track_count like the old profile page).
+    // Public projection: never select user_id or spotify_playlist_id.
     const { data: genresRows } = await supabaseServer
       .from("genres")
-      .select(
-        "id, user_id, name, parent_id, depth, sort_order, spotify_playlist_id, track_genres(track_id)"
-      )
+      .select("id, name, parent_id, depth, sort_order, track_genres(track_id)")
       .eq("user_id", user.id);
 
-    const genres: Genre[] = (genresRows ?? [])
+    const genres: GenreView[] = (genresRows ?? [])
       .map((g: Record<string, unknown>) => ({
         id: g.id as string,
-        user_id: g.user_id as string,
         name: g.name as string,
         parent_id: (g.parent_id as string | null) ?? null,
         depth: (g.depth as number) ?? 0,
         sort_order: (g.sort_order as number) ?? 0,
-        spotify_playlist_id: (g.spotify_playlist_id as string | null) ?? null,
-        track_count:
-          (g.track_genres as Array<unknown> | null)?.length ?? 0,
-        children: [],
+        track_count: (g.track_genres as Array<unknown> | null)?.length ?? 0,
+        children: [] as GenreView[],
       }))
-      .filter((g) => (g as Genre & { track_count: number }).track_count > 0)
-      .sort(
-        (a, b) =>
-          ((b as Genre & { track_count: number }).track_count ?? 0) -
-          ((a as Genre & { track_count: number }).track_count ?? 0)
-      ) as Genre[];
+      .filter((g) => g.track_count > 0)
+      .sort((a, b) => b.track_count - a.track_count);
 
     // Moods with full shape + track counts via track_moods join.
+    // Public projection: never select user_id.
     const { data: moodsRows } = await supabaseServer
       .from("moods")
-      .select(
-        "id, user_id, name, color, sort_order, track_moods(track_id)"
-      )
+      .select("id, name, color, sort_order, track_moods(track_id)")
       .eq("user_id", user.id);
 
-    const moods: Mood[] = (moodsRows ?? [])
+    const moods: MoodView[] = (moodsRows ?? [])
       .map((m: Record<string, unknown>) => ({
         id: m.id as string,
-        user_id: m.user_id as string,
         name: m.name as string,
         color: (m.color as string | null) ?? null,
         sort_order: (m.sort_order as number) ?? 0,
-        track_count:
-          (m.track_moods as Array<unknown> | null)?.length ?? 0,
+        track_count: (m.track_moods as Array<unknown> | null)?.length ?? 0,
       }))
-      .filter((m) => (m as Mood & { track_count: number }).track_count > 0)
-      .sort(
-        (a, b) =>
-          ((b as Mood & { track_count: number }).track_count ?? 0) -
-          ((a as Mood & { track_count: number }).track_count ?? 0)
-      ) as Mood[];
+      .filter((m) => m.track_count > 0)
+      .sort((a, b) => b.track_count - a.track_count);
 
-    // Fetch tracks with genre/mood joins (paginated to bypass 1000-row cap)
+    // Fetch tracks with genre/mood joins (paginated to bypass 1000-row cap).
+    // Public projection: no is_liked (owner's Spotify state), no notes.
     const trackFields =
-      "id, spotify_id, spotify_uri, title, artist, album_title, album_spotify_id, album_cover_url, duration_ms, track_number, disc_number, is_liked, is_favorite, stars, musical_key, added_at, updated_at, track_genres(genre_id, genres(id, name, parent_id, depth, sort_order)), track_moods(mood_id, moods(id, name, color, sort_order))";
+      "id, spotify_id, spotify_uri, title, artist, album_title, album_spotify_id, album_cover_url, duration_ms, track_number, disc_number, is_favorite, stars, musical_key, added_at, updated_at, track_genres(genre_id, genres(id, name, parent_id, depth, sort_order)), track_moods(mood_id, moods(id, name, color, sort_order))";
     const allTrackRows: Record<string, unknown>[] = [];
     let trackOffset = 0;
     // eslint-disable-next-line no-constant-condition
@@ -123,24 +108,42 @@ async function getProfileData(userId: string): Promise<ProfileData | null> {
       trackOffset += 1000;
     }
 
-    const tracks: Track[] = allTrackRows.map((t: Record<string, unknown>) => {
-      const { track_genres, track_moods, ...rest } = t;
+    // Explicit whitelist (never spread the DB row): whatever columns the
+    // select grows, only these fields reach the public RSC payload.
+    const tracks: TrackView[] = allTrackRows.map((t: Record<string, unknown>) => {
+      const { track_genres, track_moods } = t;
       return {
-        ...(rest as unknown as Track),
+        id: t.id as string,
+        spotify_id: (t.spotify_id as string | null) ?? null,
+        spotify_uri: (t.spotify_uri as string | null) ?? null,
+        title: t.title as string,
+        artist: t.artist as string,
+        album_title: (t.album_title as string | null) ?? null,
+        album_spotify_id: (t.album_spotify_id as string | null) ?? null,
+        album_cover_url: (t.album_cover_url as string | null) ?? null,
+        duration_ms: (t.duration_ms as number | null) ?? null,
+        track_number: (t.track_number as number | null) ?? null,
+        disc_number: (t.disc_number as number | null) ?? null,
+        is_favorite: (t.is_favorite as boolean) ?? false,
+        stars: (t.stars as number | null) ?? null,
+        musical_key: (t.musical_key as string | null) ?? null,
+        added_at: t.added_at as string,
+        updated_at: t.updated_at as string,
         genres:
           (track_genres as Array<{ genres: Record<string, unknown> }> | null)?.map(
-            (g) => g.genres as unknown as Genre
+            (g) => g.genres as unknown as GenreView
           ) ?? [],
         moods:
           (track_moods as Array<{ moods: Record<string, unknown> }> | null)?.map(
-            (m) => m.moods as unknown as Mood
+            (m) => m.moods as unknown as MoodView
           ) ?? [],
       };
     });
 
-    // Fetch albums with genre/mood joins (paginated to bypass 1000-row cap)
+    // Fetch albums with genre/mood joins (paginated to bypass 1000-row cap).
+    // Public projection: no notes (the owner's private album notes).
     const albumFields =
-      "id, spotify_id, spotify_uri, title, artist, cover_url, release_date, album_type, stars, notes, is_favorite, added_at, updated_at, album_genres(genre_id, genres(id, name, parent_id, depth, sort_order)), album_moods(mood_id, moods(id, name, color, sort_order))";
+      "id, spotify_id, spotify_uri, title, artist, cover_url, release_date, album_type, stars, is_favorite, added_at, updated_at, album_genres(genre_id, genres(id, name, parent_id, depth, sort_order)), album_moods(mood_id, moods(id, name, color, sort_order))";
     const allAlbumRows: Record<string, unknown>[] = [];
     let albumOffset = 0;
     // eslint-disable-next-line no-constant-condition
@@ -157,24 +160,36 @@ async function getProfileData(userId: string): Promise<ProfileData | null> {
       albumOffset += 1000;
     }
 
-    const albums: Album[] = allAlbumRows.map((a: Record<string, unknown>) => {
-      const { album_genres, album_moods, ...rest } = a;
+    // Explicit whitelist (never spread the DB row): album notes and any
+    // future private column cannot ride along into the public payload.
+    const albums: AlbumView[] = allAlbumRows.map((a: Record<string, unknown>) => {
+      const { album_genres, album_moods } = a;
       return {
-        ...(rest as unknown as Album),
+        id: a.id as string,
+        spotify_id: (a.spotify_id as string | null) ?? null,
+        spotify_uri: (a.spotify_uri as string | null) ?? null,
+        title: a.title as string,
+        artist: a.artist as string,
+        cover_url: (a.cover_url as string | null) ?? null,
+        release_date: (a.release_date as string | null) ?? null,
+        album_type: (a.album_type as string | null) ?? null,
+        stars: (a.stars as number | null) ?? null,
+        is_favorite: (a.is_favorite as boolean) ?? false,
+        added_at: a.added_at as string,
+        updated_at: a.updated_at as string,
         genres:
           (album_genres as Array<{ genres: Record<string, unknown> }> | null)?.map(
-            (g) => g.genres as unknown as Genre
+            (g) => g.genres as unknown as GenreView
           ) ?? [],
         moods:
           (album_moods as Array<{ moods: Record<string, unknown> }> | null)?.map(
-            (m) => m.moods as unknown as Mood
+            (m) => m.moods as unknown as MoodView
           ) ?? [],
       };
     });
 
     return {
       user: {
-        id: user.id,
         display_name: user.display_name,
         avatar_url: user.avatar_url,
         profile_public: user.profile_public,
